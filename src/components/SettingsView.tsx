@@ -1,9 +1,41 @@
-import { useState } from 'react';
-import { Download, HardDrive, Upload, Volume2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Download, HardDrive, ShieldCheck, Upload, Volume2 } from 'lucide-react';
 import { getIntervalSequencePreview, getLearnGapPreview } from '../core/srs';
-import type { AppSettings, ThemeMode } from '../types/models';
+import {
+  getStorageStatus,
+  requestPersistentStorage,
+  type StoragePersistenceInfo,
+} from '../db/storage';
+import type { AppSettings, StudyMode, ThemeMode } from '../types/models';
 import type { PwaOfflineStatus } from '../utils/pwaStatus';
-import { isSpeechSupported, speakWord } from '../utils/speech';
+import {
+  getSpeechVoiceStatus,
+  isSpeechSupported,
+  speakWord,
+  subscribeVoicesChanged,
+} from '../utils/speech';
+
+function formatBytes(bytes: number | null): string {
+  if (bytes === null) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(ts: number | null): string {
+  if (!ts) return '尚未导出过备份';
+  try {
+    return new Date(ts).toLocaleString('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '已记录';
+  }
+}
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -21,6 +53,22 @@ export function SettingsView({
   onImportBackup,
 }: SettingsViewProps) {
   const [statusMsg, setStatusMsg] = useState('');
+  const [voiceStatus, setVoiceStatus] = useState(() =>
+    getSpeechVoiceStatus(settings.speechLang)
+  );
+  const [storageInfo, setStorageInfo] = useState<StoragePersistenceInfo | null>(null);
+
+  useEffect(() => {
+    setVoiceStatus(getSpeechVoiceStatus(settings.speechLang));
+    return subscribeVoicesChanged(() => {
+      setVoiceStatus(getSpeechVoiceStatus(settings.speechLang));
+    });
+  }, [settings.speechLang]);
+
+  useEffect(() => {
+    void getStorageStatus().then(setStorageInfo);
+  }, []);
+
   const sequence = getIntervalSequencePreview(settings.intervalMultiplier, 8);
   const learnGaps = getLearnGapPreview(settings.learnRepeats, settings.intervalMultiplier);
   const ttsOk = isSpeechSupported();
@@ -139,6 +187,25 @@ export function SettingsView({
             </select>
           </div>
 
+          <div>
+            <label className="field-label" htmlFor="study-mode-select">
+              默认记忆模式
+            </label>
+            <select
+              id="study-mode-select"
+              className="select"
+              value={settings.studyMode}
+              onChange={(e) =>
+                void onUpdateSettings({ studyMode: e.target.value as StudyMode })
+              }
+            >
+              <option value="en-to-zh">看词想义（默认）</option>
+              <option value="listen">听音辨词（听力训练）</option>
+              <option value="zh-to-en">看义想词（中译英）</option>
+              <option value="spell">拼写默写（输入校验）</option>
+            </select>
+          </div>
+
           <div style={{ display: 'flex', alignItems: 'center', paddingTop: 18 }}>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
               <input
@@ -251,6 +318,18 @@ export function SettingsView({
           />
           展示新卡片时自动朗读单词
         </label>
+
+        {ttsOk && (
+          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+            语音包状态：
+            {voiceStatus.voiceCount > 0
+              ? `已检测到 ${voiceStatus.voiceCount} 个英文语音${
+                  voiceStatus.selectedName ? `（当前选用：${voiceStatus.selectedName}）` : ''
+                }${voiceStatus.hasLocalVoice ? ' · 支持离线本地语音' : ''}`
+              : '系统正在加载语音引擎，点击「测试发音」可唤醒语音包'}
+            {settings.autoSpeak && ' · 提示：部分手机浏览器需手动点一次喇叭解锁自动朗读。'}
+          </div>
+        )}
       </section>
 
       {/* Backup & Restore */}
@@ -291,6 +370,29 @@ export function SettingsView({
               }}
             />
           </label>
+        </div>
+
+        <div className="row-wrap" style={{ fontSize: 12, color: 'var(--muted)' }}>
+          <span>上次导出备份：{formatDateTime(settings.lastBackupAt)}</span>
+          {storageInfo?.supported && (
+            <>
+              <span>·</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ShieldCheck size={14} color={storageInfo.persisted ? 'var(--ok)' : 'var(--muted)'} />
+                {storageInfo.persisted ? '浏览器持久化防清理已开启' : '存储暂未锁定持久化'}
+                {storageInfo.usageBytes !== null && `（已用 ${formatBytes(storageInfo.usageBytes)}）`}
+              </span>
+              {!storageInfo.persisted && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-subtle"
+                  onClick={() => void requestPersistentStorage(true).then(setStorageInfo)}
+                >
+                  申请持久化防清理
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         {statusMsg && (

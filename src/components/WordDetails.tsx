@@ -140,6 +140,14 @@ export function WordDetails({
         )}
       </div>
 
+      {/* Personal Note */}
+      {card.note && (
+        <div className="note-banner">
+          <div className="note-banner-title">个人助记笔记</div>
+          <div className="note-banner-text">{card.note}</div>
+        </div>
+      )}
+
       {/* Bilingual Examples */}
       {examples.length > 0 && (
         <div className="detail-section">

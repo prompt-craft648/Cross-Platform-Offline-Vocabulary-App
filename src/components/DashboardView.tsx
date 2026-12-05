@@ -1,12 +1,25 @@
 import {
   BookOpen,
+  Calendar,
+  Download,
   Flame,
   GraduationCap,
   Plus,
   RotateCw,
+  ShieldAlert,
+  Star,
+  Target,
   TrendingUp,
 } from 'lucide-react';
-import { computeReviewForecast, computeStreak, isDueForReview } from '../core/srs';
+import {
+  computeActivityHeatmap,
+  computeReviewAccuracy,
+  computeReviewForecast,
+  computeStreak,
+  getIntervalSequencePreview,
+  isDueForReview,
+  isHardWord,
+} from '../core/srs';
 import type { AppSettings, DailyLog, WordBook, WordCard } from '../types/models';
 import type { TabId } from './Layout';
 
@@ -18,6 +31,8 @@ interface DashboardViewProps {
   todayKey: string;
   onSelectBook: (bookId: string) => void;
   onNavigate: (tab: TabId) => void;
+  onStartHardReview: () => void;
+  onExportBackup: () => Promise<void>;
   onOpenImport: () => void;
 }
 
@@ -29,6 +44,8 @@ export function DashboardView({
   todayKey,
   onSelectBook,
   onNavigate,
+  onStartHardReview,
+  onExportBackup,
   onOpenImport,
 }: DashboardViewProps) {
   const activeBook = books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
@@ -65,6 +82,16 @@ export function DashboardView({
   const streak = computeStreak(dailyLogs, todayKey);
   const forecast = computeReviewForecast(words, todayKey, 7);
   const maxForecast = Math.max(1, ...forecast.map((d) => d.count));
+  const sequencePreview = getIntervalSequencePreview(settings.intervalMultiplier, 7);
+  const hardWordsCount = words.filter(isHardWord).length;
+  const accuracy = computeReviewAccuracy(dailyLogs, todayKey, 7);
+  const heatmap = computeActivityHeatmap(dailyLogs, todayKey, 30);
+
+  const learnedTotalCount = words.filter((w) => w.status !== 'new').length;
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  const needsBackupReminder =
+    (settings.lastBackupAt === null && learnedTotalCount >= 10) ||
+    (settings.lastBackupAt !== null && Date.now() - settings.lastBackupAt > sevenDaysMs);
 
   return (
     <div className="stack-lg">
@@ -98,6 +125,27 @@ export function DashboardView({
           </button>
         </div>
       </header>
+
+      {needsBackupReminder && (
+        <div className="backup-reminder-banner">
+          <div className="row-wrap" style={{ gap: 8 }}>
+            <ShieldAlert size={18} color="var(--warn)" />
+            <span style={{ fontSize: 13 }}>
+              {settings.lastBackupAt === null
+                ? `你已累计学习 ${learnedTotalCount} 个单词，建议导出一份本地 JSON 备份防止浏览器清理缓存。`
+                : '距离上次导出本地备份已超过 7 天，建议更新备份以防数据丢失。'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-subtle"
+            onClick={() => void onExportBackup()}
+          >
+            <Download size={14} />
+            立即备份
+          </button>
+        </div>
+      )}
 
       {books.length === 0 ? (
         <div className="card empty-state">
@@ -194,7 +242,7 @@ export function DashboardView({
                 </div>
 
                 <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  节奏预览：1 → 2 → 3 → 5 → 8 → 12 → 18 天…
+                  节奏预览：{sequencePreview.join(' → ')} 天…
                 </div>
               </div>
 
@@ -237,6 +285,30 @@ export function DashboardView({
             </div>
           </section>
 
+          {hardWordsCount > 0 && (
+            <section className="card row-between" style={{ padding: '14px 18px', flexWrap: 'wrap' }}>
+              <div className="row-wrap">
+                <Star size={18} color="#d97706" fill="#d97706" />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                    难词 / 星标专项强化（共 {hardWordsCount} 词）
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    包含手动星标的单词与复习遗忘 ≥ 2 次的高频难词，强化练习不改原定复习计划
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-review"
+                onClick={onStartHardReview}
+              >
+                <RotateCw size={14} />
+                专项强化
+              </button>
+            </section>
+          )}
+
           {/* 7-day forecast */}
           <section className="card">
             <div className="row-between" style={{ marginBottom: 4 }}>
@@ -265,6 +337,95 @@ export function DashboardView({
                   </div>
                 );
               })}
+            </div>
+          </section>
+          {/* 7-day accuracy & 30-day heatmap */}
+          <section className="analytics-grid">
+            <div className="card stack-sm">
+              <div className="row-between">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                  <Target size={18} color="var(--ok)" />
+                  <span>近 7 天复习正确率</span>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  共 {accuracy.total} 次评分
+                </span>
+              </div>
+
+              {accuracy.total === 0 ? (
+                <div style={{ fontSize: 13, color: 'var(--muted)', padding: '12px 0' }}>
+                  最近 7 天暂无复习评分记录，完成复习后将在这里展示「认识 / 模糊 / 忘记」分布。
+                </div>
+              ) : (
+                <>
+                  <div className="row-between" style={{ alignItems: 'baseline' }}>
+                    <div className="module-big-num" style={{ fontSize: 32, color: 'var(--ok)' }}>
+                      {accuracy.ratePct}%
+                    </div>
+                    <div className="row-wrap" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      <span style={{ color: 'var(--ok)', fontWeight: 600 }}>
+                        认识 {accuracy.known}
+                      </span>
+                      <span style={{ color: 'var(--warn)', fontWeight: 600 }}>
+                        模糊 {accuracy.fuzzy}
+                      </span>
+                      <span style={{ color: 'var(--danger)', fontWeight: 600 }}>
+                        忘记 {accuracy.forgot}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="accuracy-bar" aria-label="复习评分分布">
+                    {accuracy.known > 0 && (
+                      <div
+                        className="accuracy-seg known"
+                        style={{ width: `${(accuracy.known / accuracy.total) * 100}%` }}
+                      />
+                    )}
+                    {accuracy.fuzzy > 0 && (
+                      <div
+                        className="accuracy-seg fuzzy"
+                        style={{ width: `${(accuracy.fuzzy / accuracy.total) * 100}%` }}
+                      />
+                    )}
+                    {accuracy.forgot > 0 && (
+                      <div
+                        className="accuracy-seg forgot"
+                        style={{ width: `${(accuracy.forgot / accuracy.total) * 100}%` }}
+                      />
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="card stack-sm">
+              <div className="row-between">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                  <Calendar size={18} color="var(--learn)" />
+                  <span>近 30 天学习打卡热力图</span>
+                </div>
+                <div className="heatmap-legend" aria-hidden="true">
+                  <span>少</span>
+                  <span className="heatmap-cell level-0" />
+                  <span className="heatmap-cell level-1" />
+                  <span className="heatmap-cell level-2" />
+                  <span className="heatmap-cell level-3" />
+                  <span className="heatmap-cell level-4" />
+                  <span>多</span>
+                </div>
+              </div>
+
+              <div className="heatmap-grid">
+                {heatmap.map((cell) => (
+                  <div
+                    key={cell.date}
+                    className={`heatmap-cell level-${cell.level} ${
+                      cell.date === todayKey ? 'today' : ''
+                    }`}
+                    title={`${cell.date}：新学 ${cell.newLearned} 词，复习 ${cell.reviewed} 次`}
+                  />
+                ))}
+              </div>
             </div>
           </section>
         </>

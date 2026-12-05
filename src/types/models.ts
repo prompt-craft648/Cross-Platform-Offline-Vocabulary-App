@@ -6,6 +6,8 @@ export type LearnAction = 'learned' | 'again' | 'known_already';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export type StudyMode = 'en-to-zh' | 'listen' | 'zh-to-en' | 'spell';
+
 export interface PronunciationEntry {
   pos?: string;
   phonetic: string;
@@ -60,6 +62,8 @@ export interface WordCard {
   collocations: CollocationEntry[];
   derivatives: RelatedWordEntry[];
   synonyms: RelatedWordEntry[];
+  starred: boolean;
+  note: string;
   status: WordStatus;
   intervalDays: number;
   reps: number;
@@ -90,6 +94,8 @@ export interface AppSettings {
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
   theme: ThemeMode;
+  studyMode: StudyMode;
+  lastBackupAt: number | null;
 }
 
 export interface BackupPayload {
@@ -112,6 +118,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   speechLang: 'en-US',
   speechRate: 1.0,
   theme: 'system',
+  studyMode: 'en-to-zh',
+  lastBackupAt: null,
 };
 
 /**
@@ -166,6 +174,8 @@ export function normalizeWordCard(
     collocations: Array.isArray(raw.collocations) ? raw.collocations : [],
     derivatives: Array.isArray(raw.derivatives) ? raw.derivatives : [],
     synonyms: Array.isArray(raw.synonyms) ? raw.synonyms : [],
+    starred: Boolean(raw.starred),
+    note: typeof raw.note === 'string' ? raw.note.trim() : '',
     status: raw.status ?? 'new',
     intervalDays: typeof raw.intervalDays === 'number' ? raw.intervalDays : 0,
     reps: typeof raw.reps === 'number' ? raw.reps : 0,

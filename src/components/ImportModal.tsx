@@ -355,86 +355,51 @@ export function ImportModal({
               </label>
 
               {useCustomMapping && (
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(4, 1fr)',
-                    gap: 8,
-                    marginTop: 8,
-                  }}
-                >
-                  <div>
-                    <span className="field-label">单词列</span>
-                    <select
-                      className="select"
-                      value={mapping.word}
-                      onChange={(e) =>
-                        setMapping((m) => ({ ...m, word: Number(e.target.value) }))
-                      }
-                    >
-                      {Array.from({ length: maxCols }, (_, i) => (
-                        <option key={i} value={i}>
-                          第 {i + 1} 列
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <span className="field-label">音标列</span>
-                    <select
-                      className="select"
-                      value={mapping.phonetic === null ? 'none' : String(mapping.phonetic)}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          phonetic: e.target.value === 'none' ? null : Number(e.target.value),
-                        }))
-                      }
-                    >
-                      <option value="none">无</option>
-                      {Array.from({ length: maxCols }, (_, i) => (
-                        <option key={i} value={i}>
-                          第 {i + 1} 列
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <span className="field-label">释义列</span>
-                    <select
-                      className="select"
-                      value={mapping.meaning}
-                      onChange={(e) =>
-                        setMapping((m) => ({ ...m, meaning: Number(e.target.value) }))
-                      }
-                    >
-                      {Array.from({ length: maxCols }, (_, i) => (
-                        <option key={i} value={i}>
-                          第 {i + 1} 列
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <span className="field-label">例句列</span>
-                    <select
-                      className="select"
-                      value={mapping.example === null ? 'none' : String(mapping.example)}
-                      onChange={(e) =>
-                        setMapping((m) => ({
-                          ...m,
-                          example: e.target.value === 'none' ? null : Number(e.target.value),
-                        }))
-                      }
-                    >
-                      <option value="none">无</option>
-                      {Array.from({ length: maxCols }, (_, i) => (
-                        <option key={i} value={i}>
-                          第 {i + 1} 列
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div className="mapping-grid">
+                  {(
+                    [
+                      { key: 'word', label: '单词列', required: true },
+                      { key: 'meaning', label: '中文释义列', required: true },
+                      { key: 'phonetic', label: '音标列', required: false },
+                      { key: 'englishMeaning', label: '英英释义列', required: false },
+                      { key: 'example', label: '英文例句列', required: false },
+                      { key: 'exampleZh', label: '例句翻译列', required: false },
+                      { key: 'wordForms', label: '词形变化列', required: false },
+                      { key: 'collocations', label: '固定搭配列', required: false },
+                      { key: 'derivatives', label: '派生词列', required: false },
+                      { key: 'synonyms', label: '近义词列', required: false },
+                    ] as const
+                  ).map((field) => {
+                    const currentVal = mapping[field.key];
+                    return (
+                      <div key={field.key}>
+                        <span className="field-label">{field.label}</span>
+                        <select
+                          className="select"
+                          value={
+                            currentVal === null || currentVal === undefined
+                              ? 'none'
+                              : String(currentVal)
+                          }
+                          onChange={(e) => {
+                            const val =
+                              e.target.value === 'none' ? null : Number(e.target.value);
+                            setMapping((m) => ({
+                              ...m,
+                              [field.key]: field.required ? val ?? 0 : val,
+                            }));
+                          }}
+                        >
+                          {!field.required && <option value="none">无</option>}
+                          {Array.from({ length: maxCols }, (_, i) => (
+                            <option key={i} value={i}>
+                              第 {i + 1} 列
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

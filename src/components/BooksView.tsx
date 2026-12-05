@@ -1,12 +1,15 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
+  Download,
+  Edit3,
   Plus,
   RotateCcw,
   Search,
+  Star,
   Trash2,
   Volume2,
 } from 'lucide-react';
@@ -17,8 +20,14 @@ import {
   parseWordFormsString,
   type ParsedWordEntry,
 } from '../core/parser';
-import { isDueForReview } from '../core/srs';
-import type { AppSettings, WordBook, WordCard, WordStatus } from '../types/models';
+import { isDueForReview, isHardWord } from '../core/srs';
+import {
+  normalizeWordCard,
+  type AppSettings,
+  type WordBook,
+  type WordCard,
+  type WordStatus,
+} from '../types/models';
 import { formatShortDate } from '../utils/date';
 import { speakWord } from '../utils/speech';
 import { WordDetails } from './WordDetails';
@@ -30,9 +39,12 @@ interface BooksViewProps {
   todayKey: string;
   onSelectBook: (bookId: string) => void;
   onCreateBook: (name: string) => Promise<WordBook>;
+  onRenameBook: (bookId: string, name: string) => Promise<void>;
+  onExportBook: (bookId: string) => void;
   onResetBook: (bookId: string) => Promise<void>;
   onDeleteBook: (bookId: string) => Promise<void>;
   onAddWord: (bookId: string, entry: ParsedWordEntry) => Promise<void>;
+  onUpdateWord: (card: WordCard) => Promise<void>;
   onDeleteWord: (wordId: string) => Promise<void>;
   onOpenImport: () => void;
 }
@@ -44,6 +56,66 @@ const STATUS_LABELS: Record<WordStatus, string> = {
   mastered: '已掌握',
 };
 
+interface WordFormState {
+  word: string;
+  phonetic: string;
+  meaning: string;
+  englishMeaning: string;
+  example: string;
+  exampleZh: string;
+  wordForms: string;
+  collocations: string;
+  derivatives: string;
+  synonyms: string;
+  note: string;
+  starred: boolean;
+}
+
+const EMPTY_FORM: WordFormState = {
+  word: '',
+  phonetic: '',
+  meaning: '',
+  englishMeaning: '',
+  example: '',
+  exampleZh: '',
+  wordForms: '',
+  collocations: '',
+  derivatives: '',
+  synonyms: '',
+  note: '',
+  starred: false,
+};
+
+function cardToForm(w: WordCard): WordFormState {
+  const phonetic =
+    w.pronunciations.length > 0
+      ? w.pronunciations
+          .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
+          .join('; ')
+      : w.phonetic;
+  const ex = w.examples[0] ?? (w.example ? { en: w.example, zh: '' } : null);
+  return {
+    word: w.word,
+    phonetic,
+    meaning: w.meaning,
+    englishMeaning: w.englishMeaning,
+    example: ex?.en ?? '',
+    exampleZh: ex?.zh ?? '',
+    wordForms: w.wordForms.map((wf) => `${wf.label}:${wf.form}`).join('; '),
+    collocations: w.collocations
+      .map((c) => (c.meaning ? `${c.phrase}=${c.meaning}` : c.phrase))
+      .join('; '),
+    derivatives: w.derivatives
+      .map((d) => `${d.word}${d.pos ? ` (${d.pos})` : ''}${d.meaning ? ` ${d.meaning}` : ''}`)
+      .join('; '),
+    synonyms: w.synonyms
+      .map((s) => `${s.word}${s.pos ? ` (${s.pos})` : ''}${s.meaning ? ` ${s.meaning}` : ''}`)
+      .join('; '),
+    note: w.note,
+    starred: w.starred,
+  };
+}
+
 export function BooksView({
   books,
   words,
@@ -51,9 +123,12 @@ export function BooksView({
   todayKey,
   onSelectBook,
   onCreateBook,
+  onRenameBook,
+  onExportBook,
   onResetBook,
   onDeleteBook,
   onAddWord,
+  onUpdateWord,
   onDeleteWord,
   onOpenImport,
 }: BooksViewProps) {
@@ -61,22 +136,16 @@ export function BooksView({
     settings.activeBookId ?? books[0]?.id ?? ''
   );
   const [expandedWordId, setExpandedWordId] = useState<string | null>(null);
+  const [editingWordId, setEditingWordId] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState<WordFormState>(EMPTY_FORM);
+
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | WordStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | WordStatus | 'starred'>('all');
+  const [visibleCount, setVisibleCount] = useState(60);
+
   const [showAddWord, setShowAddWord] = useState(false);
   const [showMoreFields, setShowMoreFields] = useState(false);
-  const [newWordForm, setNewWordForm] = useState({
-    word: '',
-    phonetic: '',
-    meaning: '',
-    englishMeaning: '',
-    example: '',
-    exampleZh: '',
-    wordForms: '',
-    collocations: '',
-    derivatives: '',
-    synonyms: '',
-  });
+  const [newWordForm, setNewWordForm] = useState<WordFormState>(EMPTY_FORM);
   const [newEmptyBookName, setNewEmptyBookName] = useState('');
   const [showCreateEmpty, setShowCreateEmpty] = useState(false);
 
@@ -85,6 +154,11 @@ export function BooksView({
     books.find((b) => b.id === settings.activeBookId) ??
     books[0] ??
     null;
+
+  useEffect(() => {
+    setVisibleCount(60);
+    setEditingWordId(null);
+  }, [selectedBook?.id, statusFilter, searchQuery]);
 
   const bookStats = useMemo(() => {
     const map = new Map<
@@ -110,15 +184,22 @@ export function BooksView({
     const q = searchQuery.trim().toLowerCase();
     return words.filter((w) => {
       if (w.bookId !== selectedBook.id) return false;
-      if (statusFilter !== 'all' && w.status !== statusFilter) return false;
+      if (statusFilter === 'starred') {
+        if (!isHardWord(w)) return false;
+      } else if (statusFilter !== 'all' && w.status !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         w.word.toLowerCase().includes(q) ||
         w.meaning.toLowerCase().includes(q) ||
-        w.englishMeaning.toLowerCase().includes(q)
+        w.englishMeaning.toLowerCase().includes(q) ||
+        w.note.toLowerCase().includes(q)
       );
     });
   }, [searchQuery, selectedBook, statusFilter, words]);
+
+  const displayedWords = filteredWords.slice(0, visibleCount);
 
   const handleAddSingleWord = async () => {
     if (!selectedBook) return;
@@ -153,19 +234,49 @@ export function BooksView({
         : [],
     });
 
-    setNewWordForm({
-      word: '',
-      phonetic: '',
-      meaning: '',
-      englishMeaning: '',
-      example: '',
-      exampleZh: '',
-      wordForms: '',
-      collocations: '',
-      derivatives: '',
-      synonyms: '',
-    });
+    setNewWordForm(EMPTY_FORM);
     setShowAddWord(false);
+  };
+
+  const handleSaveEditWord = async (original: WordCard) => {
+    if (!editForm.word.trim() || !editForm.meaning.trim()) return;
+    const pronunciations = editForm.phonetic.trim()
+      ? parsePronunciationsString(editForm.phonetic)
+      : [];
+    const exampleEn = editForm.example.trim();
+    const exampleZh = editForm.exampleZh.trim();
+    const restExamples = original.examples.slice(1);
+    const examples = exampleEn
+      ? [{ en: exampleEn, zh: exampleZh }, ...restExamples]
+      : restExamples;
+
+    const updated = normalizeWordCard({
+      ...original,
+      word: editForm.word.trim(),
+      phonetic: pronunciations[0]?.phonetic ?? editForm.phonetic.trim(),
+      meaning: editForm.meaning.trim(),
+      englishMeaning: editForm.englishMeaning.trim(),
+      example: exampleEn,
+      examples,
+      pronunciations,
+      wordForms: editForm.wordForms.trim()
+        ? parseWordFormsString(editForm.wordForms)
+        : [],
+      collocations: editForm.collocations.trim()
+        ? parseCollocationsString(editForm.collocations)
+        : [],
+      derivatives: editForm.derivatives.trim()
+        ? parseRelatedWordsString(editForm.derivatives)
+        : [],
+      synonyms: editForm.synonyms.trim()
+        ? parseRelatedWordsString(editForm.synonyms)
+        : [],
+      note: editForm.note.trim(),
+      starred: editForm.starred,
+    });
+
+    await onUpdateWord(updated);
+    setEditingWordId(null);
   };
 
   const handleCreateEmptyBook = async () => {
@@ -176,12 +287,18 @@ export function BooksView({
     setShowCreateEmpty(false);
   };
 
+  const confirmDeleteWord = (w: WordCard) => {
+    if (window.confirm(`确定删除单词「${w.word}」吗？`)) {
+      void onDeleteWord(w.id);
+    }
+  };
+
   return (
     <div className="stack-lg">
       <header className="page-header">
         <div>
           <h1 className="page-title">词书管理</h1>
-          <p className="page-subtitle">导入本地词库、切换当前学习词书或管理单词条目</p>
+          <p className="page-subtitle">导入本地词库、切换当前学习词书或编辑单词条目</p>
         </div>
 
         <div className="row-wrap">
@@ -272,7 +389,10 @@ export function BooksView({
                       <button
                         type="button"
                         className="btn btn-sm btn-learn"
-                        onClick={() => onSelectBook(book.id)}
+                        onClick={() => {
+                          onSelectBook(book.id);
+                          setInspectBookId(book.id);
+                        }}
                       >
                         设为当前词书
                       </button>
@@ -288,6 +408,27 @@ export function BooksView({
                       type="button"
                       className="btn btn-sm btn-subtle"
                       onClick={() => {
+                        const nextName = window.prompt('重命名词书：', book.name);
+                        if (nextName && nextName.trim() && nextName.trim() !== book.name) {
+                          void onRenameBook(book.id, nextName.trim());
+                        }
+                      }}
+                      title="重命名词书"
+                    >
+                      <Edit3 size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle"
+                      onClick={() => onExportBook(book.id)}
+                      title="导出该词书 (.json)"
+                    >
+                      <Download size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle"
+                      onClick={() => {
                         if (window.confirm(`确定重置「${book.name}」的学习进度吗？所有单词将恢复为未学状态。`)) {
                           void onResetBook(book.id);
                         }
@@ -295,7 +436,6 @@ export function BooksView({
                       title="重置学习进度"
                     >
                       <RotateCcw size={14} />
-                      重置
                     </button>
                     <button
                       type="button"
@@ -317,13 +457,13 @@ export function BooksView({
 
           {selectedBook && (
             <section className="card stack-md">
-              <div className="row-between">
+              <div className="row-between" style={{ flexWrap: 'wrap' }}>
                 <div>
                   <div style={{ fontWeight: 800, fontSize: 17 }}>
                     词表详情 · {selectedBook.name}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                    显示 {filteredWords.length} 个单词（点击任意单词行可展开完整词典详情）
+                    共匹配 {filteredWords.length} 个单词（点击任意单词可展开词典详情）
                   </div>
                 </div>
                 <button
@@ -474,14 +614,14 @@ export function BooksView({
                   <input
                     className="input"
                     style={{ paddingLeft: 32 }}
-                    placeholder="搜索单词、中文或英英释义..."
+                    placeholder="搜索单词、中英释义或笔记..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
                 </div>
 
-                <div className="segmented">
-                  {(['all', 'new', 'learning', 'review', 'mastered'] as const).map(
+                <div className="segmented" style={{ flexWrap: 'wrap' }}>
+                  {(['all', 'starred', 'new', 'learning', 'review', 'mastered'] as const).map(
                     (st) => (
                       <button
                         key={st}
@@ -489,14 +629,19 @@ export function BooksView({
                         className={statusFilter === st ? 'active' : ''}
                         onClick={() => setStatusFilter(st)}
                       >
-                        {st === 'all' ? '全部' : STATUS_LABELS[st]}
+                        {st === 'all'
+                          ? '全部'
+                          : st === 'starred'
+                          ? '难词/星标'
+                          : STATUS_LABELS[st]}
                       </button>
                     )
                   )}
                 </div>
               </div>
 
-              <div className="table-wrap">
+              {/* Desktop / Tablet Table */}
+              <div className="table-wrap desktop-word-table">
                 <table className="preview-table">
                   <thead>
                     <tr>
@@ -508,8 +653,9 @@ export function BooksView({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredWords.slice(0, 120).map((w) => {
+                    {displayedWords.map((w) => {
                       const isExpanded = expandedWordId === w.id;
+                      const isEditing = editingWordId === w.id;
                       return (
                         <Fragment key={w.id}>
                           <tr
@@ -526,6 +672,9 @@ export function BooksView({
                                   <ChevronRight size={14} color="var(--muted)" />
                                 )}
                                 <span style={{ fontWeight: 700 }}>{w.word}</span>
+                                {w.starred && (
+                                  <Star size={12} color="#d97706" fill="#d97706" />
+                                )}
                               </div>
                               {w.pronunciations.length > 0 ? (
                                 <div style={{ fontSize: 11, color: 'var(--muted)', paddingLeft: 20 }}>
@@ -590,8 +739,38 @@ export function BooksView({
                                 </button>
                                 <button
                                   type="button"
+                                  className="btn btn-sm btn-subtle"
+                                  onClick={() =>
+                                    void onUpdateWord({ ...w, starred: !w.starred })
+                                  }
+                                  title={w.starred ? '取消星标' : '星标难词'}
+                                >
+                                  <Star
+                                    size={14}
+                                    color={w.starred ? '#d97706' : 'currentColor'}
+                                    fill={w.starred ? '#d97706' : 'none'}
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-subtle"
+                                  onClick={() => {
+                                    if (isEditing) {
+                                      setEditingWordId(null);
+                                    } else {
+                                      setEditForm(cardToForm(w));
+                                      setEditingWordId(w.id);
+                                      setExpandedWordId(w.id);
+                                    }
+                                  }}
+                                  title="编辑单词"
+                                >
+                                  <Edit3 size={14} />
+                                </button>
+                                <button
+                                  type="button"
                                   className="btn btn-sm btn-danger"
-                                  onClick={() => void onDeleteWord(w.id)}
+                                  onClick={() => confirmDeleteWord(w)}
                                   title="删除单词"
                                 >
                                   <Trash2 size={14} />
@@ -599,15 +778,24 @@ export function BooksView({
                               </div>
                             </td>
                           </tr>
-                          {isExpanded && (
+                          {(isExpanded || isEditing) && (
                             <tr className="expanded-detail-row">
                               <td colSpan={5} style={{ padding: 16 }}>
-                                <WordDetails
-                                  card={w}
-                                  speechLang={settings.speechLang}
-                                  speechRate={settings.speechRate}
-                                  showChineseFirst={settings.showChineseFirst}
-                                />
+                                {isEditing ? (
+                                  <EditWordInlineForm
+                                    form={editForm}
+                                    onChange={setEditForm}
+                                    onCancel={() => setEditingWordId(null)}
+                                    onSave={() => void handleSaveEditWord(w)}
+                                  />
+                                ) : (
+                                  <WordDetails
+                                    card={w}
+                                    speechLang={settings.speechLang}
+                                    speechRate={settings.speechRate}
+                                    showChineseFirst={settings.showChineseFirst}
+                                  />
+                                )}
                               </td>
                             </tr>
                           )}
@@ -624,15 +812,270 @@ export function BooksView({
                   </tbody>
                 </table>
               </div>
-              {filteredWords.length > 120 && (
-                <div style={{ fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
-                  当前仅展示前 120 条，请使用搜索框快速定位目标单词。
+
+              {/* Mobile Card List */}
+              <div className="mobile-word-list">
+                {displayedWords.map((w) => {
+                  const isExpanded = expandedWordId === w.id;
+                  const isEditing = editingWordId === w.id;
+                  return (
+                    <div key={w.id} className="mobile-word-item">
+                      <div
+                        className="mobile-word-head"
+                        onClick={() =>
+                          setExpandedWordId((cur) => (cur === w.id ? null : w.id))
+                        }
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <strong style={{ fontSize: 16 }}>{w.word}</strong>
+                            {w.starred && <Star size={13} color="#d97706" fill="#d97706" />}
+                            <span
+                              className={`pill ${
+                                w.status === 'new'
+                                  ? ''
+                                  : w.status === 'mastered'
+                                  ? 'pill-ok'
+                                  : 'pill-review'
+                              }`}
+                            >
+                              {STATUS_LABELS[w.status]}
+                              {w.intervalDays > 0 ? ` · ${w.intervalDays}天` : ''}
+                            </span>
+                          </div>
+                          {(w.pronunciations.length > 0 || w.phonetic) && (
+                            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                              {w.pronunciations.length > 0
+                                ? w.pronunciations
+                                    .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
+                                    .join(' / ')
+                                : w.phonetic}
+                            </div>
+                          )}
+                          <div style={{ fontSize: 14, marginTop: 4 }}>{w.meaning}</div>
+                        </div>
+                        {isExpanded ? (
+                          <ChevronDown size={16} color="var(--muted)" />
+                        ) : (
+                          <ChevronRight size={16} color="var(--muted)" />
+                        )}
+                      </div>
+
+                      <div className="row-between" style={{ marginTop: 8 }}>
+                        <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                          {w.nextReviewDate
+                            ? `下次复习：${formatShortDate(w.nextReviewDate, todayKey)}`
+                            : '尚未开始复习'}
+                        </span>
+                        <div className="row-wrap" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-subtle"
+                            onClick={() =>
+                              speakWord(
+                                w.pronunciations[0]?.speakText || w.word,
+                                settings.speechLang,
+                                settings.speechRate
+                              )
+                            }
+                            aria-label="发音"
+                          >
+                            <Volume2 size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-subtle"
+                            onClick={() =>
+                              void onUpdateWord({ ...w, starred: !w.starred })
+                            }
+                            aria-label="星标难词"
+                          >
+                            <Star
+                              size={14}
+                              color={w.starred ? '#d97706' : 'currentColor'}
+                              fill={w.starred ? '#d97706' : 'none'}
+                            />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-subtle"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingWordId(null);
+                              } else {
+                                setEditForm(cardToForm(w));
+                                setEditingWordId(w.id);
+                                setExpandedWordId(w.id);
+                              }
+                            }}
+                            aria-label="编辑"
+                          >
+                            <Edit3 size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => confirmDeleteWord(w)}
+                            aria-label="删除"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {(isExpanded || isEditing) && (
+                        <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px dashed var(--border)' }}>
+                          {isEditing ? (
+                            <EditWordInlineForm
+                              form={editForm}
+                              onChange={setEditForm}
+                              onCancel={() => setEditingWordId(null)}
+                              onSave={() => void handleSaveEditWord(w)}
+                            />
+                          ) : (
+                            <WordDetails
+                              card={w}
+                              speechLang={settings.speechLang}
+                              speechRate={settings.speechRate}
+                              showChineseFirst={settings.showChineseFirst}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {filteredWords.length === 0 && (
+                  <div style={{ textAlign: 'center', color: 'var(--muted)', padding: 24 }}>
+                    没有匹配的单词
+                  </div>
+                )}
+              </div>
+
+              {filteredWords.length > visibleCount && (
+                <div style={{ display: 'flex', justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={() => setVisibleCount((c) => c + 60)}
+                  >
+                    加载更多（已显示 {displayedWords.length} / {filteredWords.length}）
+                  </button>
                 </div>
               )}
             </section>
           )}
         </>
       )}
+    </div>
+  );
+}
+
+function EditWordInlineForm({
+  form,
+  onChange,
+  onCancel,
+  onSave,
+}: {
+  form: WordFormState;
+  onChange: (next: WordFormState) => void;
+  onCancel: () => void;
+  onSave: () => void;
+}) {
+  return (
+    <div className="stack-sm">
+      <div style={{ fontWeight: 700, fontSize: 13 }}>编辑词条（保留原有复习进度）</div>
+      <div className="form-grid-2">
+        <input
+          className="input"
+          placeholder="单词"
+          value={form.word}
+          onChange={(e) => onChange({ ...form, word: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="音标（支持多词性）"
+          value={form.phonetic}
+          onChange={(e) => onChange({ ...form, phonetic: e.target.value })}
+        />
+      </div>
+      <input
+        className="input"
+        placeholder="中文释义"
+        value={form.meaning}
+        onChange={(e) => onChange({ ...form, meaning: e.target.value })}
+      />
+      <input
+        className="input"
+        placeholder="英英释义"
+        value={form.englishMeaning}
+        onChange={(e) => onChange({ ...form, englishMeaning: e.target.value })}
+      />
+      <div className="form-grid-2">
+        <input
+          className="input"
+          placeholder="英文例句"
+          value={form.example}
+          onChange={(e) => onChange({ ...form, example: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="例句翻译"
+          value={form.exampleZh}
+          onChange={(e) => onChange({ ...form, exampleZh: e.target.value })}
+        />
+      </div>
+      <div className="form-grid-2">
+        <input
+          className="input"
+          placeholder="词形变化（如 过去式:recorded）"
+          value={form.wordForms}
+          onChange={(e) => onChange({ ...form, wordForms: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="固定搭配（如 break a record=打破纪录）"
+          value={form.collocations}
+          onChange={(e) => onChange({ ...form, collocations: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="派生词"
+          value={form.derivatives}
+          onChange={(e) => onChange({ ...form, derivatives: e.target.value })}
+        />
+        <input
+          className="input"
+          placeholder="近义词"
+          value={form.synonyms}
+          onChange={(e) => onChange({ ...form, synonyms: e.target.value })}
+        />
+      </div>
+      <textarea
+        className="textarea"
+        style={{ minHeight: 64 }}
+        placeholder="个人助记笔记"
+        value={form.note}
+        onChange={(e) => onChange({ ...form, note: e.target.value })}
+      />
+      <div className="row-between">
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
+          <input
+            type="checkbox"
+            checked={form.starred}
+            onChange={(e) => onChange({ ...form, starred: e.target.checked })}
+          />
+          标为星标难词
+        </label>
+        <div className="row-wrap">
+          <button type="button" className="btn btn-sm btn-subtle" onClick={onCancel}>
+            取消
+          </button>
+          <button type="button" className="btn btn-sm btn-learn" onClick={onSave}>
+            保存修改
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

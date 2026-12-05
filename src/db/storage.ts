@@ -366,3 +366,63 @@ export async function importAllData(payload: BackupPayload): Promise<void> {
 
   await txComplete(tx);
 }
+
+export interface StoragePersistenceInfo {
+  supported: boolean;
+  persisted: boolean;
+  usageBytes: number | null;
+  quotaBytes: number | null;
+}
+
+export async function getStorageStatus(): Promise<StoragePersistenceInfo> {
+  if (typeof navigator === 'undefined' || !navigator.storage) {
+    return { supported: false, persisted: false, usageBytes: null, quotaBytes: null };
+  }
+  try {
+    const persisted =
+      typeof navigator.storage.persisted === 'function'
+        ? await navigator.storage.persisted()
+        : false;
+    const estimate =
+      typeof navigator.storage.estimate === 'function'
+        ? await navigator.storage.estimate()
+        : null;
+    return {
+      supported: true,
+      persisted,
+      usageBytes: typeof estimate?.usage === 'number' ? estimate.usage : null,
+      quotaBytes: typeof estimate?.quota === 'number' ? estimate.quota : null,
+    };
+  } catch {
+    return { supported: false, persisted: false, usageBytes: null, quotaBytes: null };
+  }
+}
+
+export async function requestPersistentStorage(
+  promptPersist: boolean = true
+): Promise<StoragePersistenceInfo> {
+  if (typeof navigator === 'undefined' || !navigator.storage) {
+    return { supported: false, persisted: false, usageBytes: null, quotaBytes: null };
+  }
+  try {
+    let persisted =
+      typeof navigator.storage.persisted === 'function'
+        ? await navigator.storage.persisted()
+        : false;
+    if (!persisted && promptPersist && typeof navigator.storage.persist === 'function') {
+      persisted = await navigator.storage.persist();
+    }
+    const estimate =
+      typeof navigator.storage.estimate === 'function'
+        ? await navigator.storage.estimate()
+        : null;
+    return {
+      supported: true,
+      persisted,
+      usageBytes: typeof estimate?.usage === 'number' ? estimate.usage : null,
+      quotaBytes: typeof estimate?.quota === 'number' ? estimate.quota : null,
+    };
+  } catch {
+    return { supported: false, persisted: false, usageBytes: null, quotaBytes: null };
+  }
+}

@@ -283,3 +283,81 @@ export function computeStreak(logs: DailyLog[], todayKey: string): number {
   }
   return streak;
 }
+
+/**
+ * Determine whether a word is considered a hard/starred word for focused drilling.
+ */
+export function isHardWord(card: WordCard): boolean {
+  return Boolean(card.starred) || card.lapses >= 2;
+}
+
+/**
+ * Compute daily activity heatmap entries for the last N days ending on todayKey.
+ */
+export function computeActivityHeatmap(
+  logs: DailyLog[],
+  todayKey: string,
+  days: number = 30
+): Array<{
+  date: string;
+  newLearned: number;
+  reviewed: number;
+  total: number;
+  level: 0 | 1 | 2 | 3 | 4;
+}> {
+  const byDate = new Map(logs.map((l) => [l.date, l]));
+  const result: Array<{
+    date: string;
+    newLearned: number;
+    reviewed: number;
+    total: number;
+    level: 0 | 1 | 2 | 3 | 4;
+  }> = [];
+
+  for (let i = days - 1; i >= 0; i--) {
+    const date = addLocalDays(todayKey, -i);
+    const log = byDate.get(date);
+    const newLearned = log?.newLearned ?? 0;
+    const reviewed = log?.reviewed ?? 0;
+    const total = newLearned + reviewed;
+    let level: 0 | 1 | 2 | 3 | 4 = 0;
+    if (total > 30) level = 4;
+    else if (total >= 16) level = 3;
+    else if (total >= 6) level = 2;
+    else if (total >= 1) level = 1;
+    result.push({ date, newLearned, reviewed, total, level });
+  }
+  return result;
+}
+
+/**
+ * Compute review accuracy (known / (known + fuzzy + forgot)) over the last N days ending on todayKey.
+ * If days <= 0, aggregates across all logs.
+ */
+export function computeReviewAccuracy(
+  logs: DailyLog[],
+  todayKey: string,
+  days: number = 7
+): {
+  total: number;
+  known: number;
+  fuzzy: number;
+  forgot: number;
+  ratePct: number | null;
+} {
+  const startKey = days > 0 ? addLocalDays(todayKey, -(days - 1)) : '';
+  let known = 0;
+  let fuzzy = 0;
+  let forgot = 0;
+
+  for (const log of logs) {
+    if (days > 0 && (log.date < startKey || log.date > todayKey)) continue;
+    known += log.known ?? 0;
+    fuzzy += log.fuzzy ?? 0;
+    forgot += log.forgot ?? 0;
+  }
+
+  const total = known + fuzzy + forgot;
+  const ratePct = total > 0 ? Math.round((known / total) * 100) : null;
+  return { total, known, fuzzy, forgot, ratePct };
+}

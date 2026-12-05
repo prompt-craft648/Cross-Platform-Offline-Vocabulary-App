@@ -12,11 +12,14 @@ import {
   applyReviewRating,
   calcLearnSessionGap,
   calcNextInterval,
+  computeActivityHeatmap,
+  computeReviewAccuracy,
   computeReviewForecast,
   computeStreak,
   getIntervalSequencePreview,
   getLearnGapPreview,
   isDueForReview,
+  isHardWord,
 } from './srs';
 
 function makeWord(overrides: Partial<WordCard> = {}): WordCard {
@@ -219,5 +222,35 @@ describe('SRS x1.5 engine', () => {
     ];
     expect(computeStreak(logs, '2026-11-29')).toBe(2);
     expect(computeStreak(logs, '2026-12-01')).toBe(0);
+  });
+
+  it('computes hard word status, 30-day heatmap, 7-day accuracy, and card defaults', () => {
+    const normal = makeWord();
+    expect(normal.starred).toBe(false);
+    expect(normal.note).toBe('');
+    expect(isHardWord(normal)).toBe(false);
+
+    expect(isHardWord(makeWord({ starred: true }))).toBe(true);
+    expect(isHardWord(makeWord({ lapses: 2 }))).toBe(true);
+
+    const logs: DailyLog[] = [
+      { date: '2026-11-28', newLearned: 5, reviewed: 10, forgot: 2, fuzzy: 1, known: 7 },
+      { date: '2026-11-29', newLearned: 20, reviewed: 15, forgot: 1, fuzzy: 2, known: 12 },
+    ];
+    const heatmap = computeActivityHeatmap(logs, '2026-11-29', 3);
+    expect(heatmap.map((h) => [h.date, h.total, h.level])).toEqual([
+      ['2026-11-27', 0, 0],
+      ['2026-11-28', 15, 2],
+      ['2026-11-29', 35, 4],
+    ]);
+
+    const acc = computeReviewAccuracy(logs, '2026-11-29', 7);
+    expect(acc).toEqual({
+      total: 25,
+      known: 19,
+      fuzzy: 3,
+      forgot: 3,
+      ratePct: 76,
+    });
   });
 });

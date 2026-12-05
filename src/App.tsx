@@ -15,6 +15,7 @@ import {
   importAllData,
   incrementDailyLog,
   initDatabase,
+  requestPersistentStorage,
   resetBookProgress,
   saveBook,
   saveSettings,
@@ -27,6 +28,7 @@ import {
   normalizeWordCard,
   type AppSettings,
   type DailyLog,
+  type StudyMode,
   type WordBook,
   type WordCard,
 } from './types/models';
@@ -43,6 +45,9 @@ function createId(prefix: string): string {
 export function App() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>('home');
+  const [reviewInitialScope, setReviewInitialScope] = useState<'book' | 'all' | 'hard' | undefined>(
+    undefined
+  );
   const [showImport, setShowImport] = useState(false);
   const [toast, setToast] = useState('');
   const [pwaStatus, setPwaStatus] = useState<PwaOfflineStatus>('checking');
@@ -52,7 +57,25 @@ export function App() {
   const [words, setWords] = useState<WordCard[]>([]);
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
 
-  const todayKey = getLocalDateKey();
+  const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
+
+  useEffect(() => {
+    const syncToday = () => {
+      const next = getLocalDateKey();
+      setTodayKey((prev) => (prev === next ? prev : next));
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncToday();
+    };
+    window.addEventListener('focus', syncToday);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(syncToday, 60_000);
+    return () => {
+      window.removeEventListener('focus', syncToday);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -85,20 +108,35 @@ export function App() {
 
   useEffect(() => {
     void reloadAll().finally(() => setLoading(false));
+    void requestPersistentStorage(true);
   }, [reloadAll]);
 
-  // Apply light/dark/system theme
+  // Apply light/dark/system theme and sync theme-color meta
   useEffect(() => {
     const root = document.documentElement;
+    const syncMetaColor = (isDark: boolean) => {
+      const meta = document.getElementById('theme-color-meta') as HTMLMetaElement | null;
+      if (meta) {
+        meta.content = isDark ? '#141413' : '#F7F7F4';
+      }
+    };
+
     if (settings.theme === 'dark') {
       root.setAttribute('data-theme', 'dark');
+      syncMetaColor(true);
     } else if (settings.theme === 'light') {
       root.removeAttribute('data-theme');
+      syncMetaColor(false);
     } else {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
       const applySystem = () => {
-        if (media.matches) root.setAttribute('data-theme', 'dark');
-        else root.removeAttribute('data-theme');
+        if (media.matches) {
+          root.setAttribute('data-theme', 'dark');
+          syncMetaColor(true);
+        } else {
+          root.removeAttribute('data-theme');
+          syncMetaColor(false);
+        }
       };
       applySystem();
       media.addEventListener('change', applySystem);
@@ -274,6 +312,54 @@ export function App() {
     [notify]
   );
 
+  const handleUpdateWord = useCallback(async (updated: WordCard) => {
+    const normalized = normalizeWordCard(updated);
+    await saveWord(normalized);
+    setWords((prev) => prev.map((w) => (w.id === normalized.id ? normalized : w)));
+  }, []);
+
+  const handleRenameBook = useCallback(
+    async (bookId: string, name: string) => {
+      const target = books.find((b) => b.id === bookId);
+      if (!target) return;
+      const updated = { ...target, name, updatedAt: Date.now() };
+      await saveBook(updated);
+      setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
+      notify(`已重命名为：${name}`);
+    },
+    [books, notify]
+  );
+
+  const handleExportBook = useCallback(
+    (bookId: string) => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) return;
+      const list = words
+        .filter((w) => w.bookId === bookId)
+        .map((w) => ({
+          word: w.word,
+          pronunciations: w.pronunciations,
+          meaning: w.meaning,
+          englishMeaning: w.englishMeaning,
+          examples: w.examples,
+          wordForms: w.wordForms,
+          collocations: w.collocations,
+          derivatives: w.derivatives,
+          synonyms: w.synonyms,
+        }));
+      const json = JSON.stringify(list, null, 2);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${book.name}-${todayKey}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify(`已导出词书「${book.name}」`);
+    },
+    [books, notify, todayKey, words]
+  );
+
   const handleImportSubmit = useCallback(
     async (payload: ImportSubmitPayload) => {
       const now = Date.now();
@@ -388,8 +474,9 @@ export function App() {
     a.download = `倍增词典备份-${todayKey}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    await handleUpdateSettings({ lastBackupAt: Date.now() });
     notify('已导出本地备份文件');
-  }, [notify, todayKey]);
+  }, [handleUpdateSettings, notify, todayKey]);
 
   const handleImportBackup = useCallback(
     async (file: File) => {
@@ -425,7 +512,10 @@ export function App() {
   return (
     <Layout
       activeTab={activeTab}
-      onChangeTab={setActiveTab}
+      onChangeTab={(tab) => {
+        if (tab !== 'review') setReviewInitialScope(undefined);
+        setActiveTab(tab);
+      }}
       learnBadge={learnBadge}
       reviewBadge={reviewBadge}
       activeBookName={activeBook?.name ?? ''}
@@ -438,7 +528,15 @@ export function App() {
           settings={settings}
           todayKey={todayKey}
           onSelectBook={(id) => void handleSelectBook(id)}
-          onNavigate={setActiveTab}
+          onNavigate={(tab) => {
+            setReviewInitialScope(undefined);
+            setActiveTab(tab);
+          }}
+          onStartHardReview={() => {
+            setReviewInitialScope('hard');
+            setActiveTab('review');
+          }}
+          onExportBackup={handleExportBackup}
           onOpenImport={() => setShowImport(true)}
         />
       )}
@@ -453,7 +551,14 @@ export function App() {
           modalOpen={showImport}
           onCommitCard={handleCommitCard}
           onUndoCard={handleCommitCard}
-          onGoToReview={() => setActiveTab('review')}
+          onUpdateWord={handleUpdateWord}
+          onChangeStudyMode={(studyMode: StudyMode) =>
+            void handleUpdateSettings({ studyMode })
+          }
+          onGoToReview={() => {
+            setReviewInitialScope(undefined);
+            setActiveTab('review');
+          }}
           onOpenImport={() => setShowImport(true)}
         />
       )}
@@ -465,8 +570,13 @@ export function App() {
           settings={settings}
           todayKey={todayKey}
           modalOpen={showImport}
+          initialScope={reviewInitialScope}
           onCommitCard={handleCommitCard}
           onUndoCard={handleCommitCard}
+          onUpdateWord={handleUpdateWord}
+          onChangeStudyMode={(studyMode: StudyMode) =>
+            void handleUpdateSettings({ studyMode })
+          }
           onGoToLearn={() => setActiveTab('learn')}
         />
       )}
@@ -479,9 +589,12 @@ export function App() {
           todayKey={todayKey}
           onSelectBook={(id) => void handleSelectBook(id)}
           onCreateBook={handleCreateBook}
+          onRenameBook={handleRenameBook}
+          onExportBook={handleExportBook}
           onResetBook={handleResetBook}
           onDeleteBook={handleDeleteBook}
           onAddWord={handleAddWord}
+          onUpdateWord={handleUpdateWord}
           onDeleteWord={handleDeleteWord}
           onOpenImport={() => setShowImport(true)}
         />
