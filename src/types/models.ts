@@ -1,0 +1,178 @@
+export type WordStatus = 'new' | 'learning' | 'review' | 'mastered';
+
+export type ReviewRating = 'forgot' | 'fuzzy' | 'known';
+
+export type LearnAction = 'learned' | 'again' | 'known_already';
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export interface PronunciationEntry {
+  pos?: string;
+  phonetic: string;
+  speakText?: string;
+}
+
+export interface ExampleSentence {
+  en: string;
+  zh: string;
+}
+
+export interface WordFormEntry {
+  label: string;
+  form: string;
+}
+
+export interface CollocationEntry {
+  phrase: string;
+  meaning: string;
+}
+
+export interface RelatedWordEntry {
+  word: string;
+  pos?: string;
+  meaning: string;
+}
+
+export interface LearnSessionItem {
+  wordId: string;
+  stage: number;
+}
+
+export interface WordBook {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WordCard {
+  id: string;
+  bookId: string;
+  word: string;
+  phonetic: string;
+  meaning: string;
+  example: string;
+  pronunciations: PronunciationEntry[];
+  englishMeaning: string;
+  examples: ExampleSentence[];
+  wordForms: WordFormEntry[];
+  collocations: CollocationEntry[];
+  derivatives: RelatedWordEntry[];
+  synonyms: RelatedWordEntry[];
+  status: WordStatus;
+  intervalDays: number;
+  reps: number;
+  lapses: number;
+  nextReviewDate: string | null;
+  learnedDate: string | null;
+  lastReviewedAt: number | null;
+  createdAt: number;
+}
+
+export interface DailyLog {
+  date: string;
+  newLearned: number;
+  reviewed: number;
+  forgot: number;
+  fuzzy: number;
+  known: number;
+}
+
+export interface AppSettings {
+  activeBookId: string | null;
+  dailyNewLimit: number;
+  intervalMultiplier: number;
+  masteryThresholdDays: number;
+  learnRepeats: number;
+  showChineseFirst: boolean;
+  autoSpeak: boolean;
+  speechLang: 'en-US' | 'en-GB';
+  speechRate: number;
+  theme: ThemeMode;
+}
+
+export interface BackupPayload {
+  version: 1;
+  exportedAt: number;
+  settings: AppSettings;
+  books: WordBook[];
+  words: WordCard[];
+  dailyLogs: DailyLog[];
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  activeBookId: null,
+  dailyNewLimit: 20,
+  intervalMultiplier: 1.5,
+  masteryThresholdDays: 18,
+  learnRepeats: 3,
+  showChineseFirst: true,
+  autoSpeak: false,
+  speechLang: 'en-US',
+  speechRate: 1.0,
+  theme: 'system',
+};
+
+/**
+ * Normalize legacy or partial WordCard objects so all rich dictionary arrays are guaranteed present.
+ */
+export function normalizeWordCard(
+  raw: WordCard | (Partial<WordCard> & Pick<WordCard, 'id' | 'bookId' | 'word' | 'meaning'>)
+): WordCard {
+  const rawPronunciations = Array.isArray(raw.pronunciations) ? raw.pronunciations : [];
+  const legacyPhonetic = typeof raw.phonetic === 'string' ? raw.phonetic.trim() : '';
+  const pronunciations: PronunciationEntry[] =
+    rawPronunciations.length > 0
+      ? rawPronunciations
+          .filter((p) => p && typeof p.phonetic === 'string' && p.phonetic.trim().length > 0)
+          .map((p) => ({
+            pos: p.pos?.trim() || undefined,
+            phonetic: p.phonetic.trim(),
+            speakText: p.speakText?.trim() || undefined,
+          }))
+      : legacyPhonetic
+      ? [{ phonetic: legacyPhonetic }]
+      : [];
+
+  const rawExamples = Array.isArray(raw.examples) ? raw.examples : [];
+  const legacyExample = typeof raw.example === 'string' ? raw.example.trim() : '';
+  const examples: ExampleSentence[] =
+    rawExamples.length > 0
+      ? rawExamples
+          .filter((ex) => ex && typeof ex.en === 'string' && ex.en.trim().length > 0)
+          .map((ex) => ({
+            en: ex.en.trim(),
+            zh: typeof ex.zh === 'string' ? ex.zh.trim() : '',
+          }))
+      : legacyExample
+      ? [{ en: legacyExample, zh: '' }]
+      : [];
+
+  const phonetic = pronunciations[0]?.phonetic ?? legacyPhonetic;
+  const example = examples[0]?.en ?? legacyExample;
+
+  return {
+    id: raw.id,
+    bookId: raw.bookId,
+    word: raw.word,
+    phonetic,
+    meaning: raw.meaning,
+    example,
+    pronunciations,
+    englishMeaning: typeof raw.englishMeaning === 'string' ? raw.englishMeaning.trim() : '',
+    examples,
+    wordForms: Array.isArray(raw.wordForms) ? raw.wordForms : [],
+    collocations: Array.isArray(raw.collocations) ? raw.collocations : [],
+    derivatives: Array.isArray(raw.derivatives) ? raw.derivatives : [],
+    synonyms: Array.isArray(raw.synonyms) ? raw.synonyms : [],
+    status: raw.status ?? 'new',
+    intervalDays: typeof raw.intervalDays === 'number' ? raw.intervalDays : 0,
+    reps: typeof raw.reps === 'number' ? raw.reps : 0,
+    lapses: typeof raw.lapses === 'number' ? raw.lapses : 0,
+    nextReviewDate: raw.nextReviewDate ?? null,
+    learnedDate: raw.learnedDate ?? null,
+    lastReviewedAt: raw.lastReviewedAt ?? null,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+  };
+}

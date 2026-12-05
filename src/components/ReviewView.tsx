@@ -1,0 +1,469 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Eye,
+  RotateCw,
+  Undo2,
+} from 'lucide-react';
+import { applyReviewRating, calcNextInterval, isDueForReview } from '../core/srs';
+import type {
+  AppSettings,
+  DailyLog,
+  ReviewRating,
+  WordBook,
+  WordCard,
+} from '../types/models';
+import { formatShortDate } from '../utils/date';
+import { speakWord } from '../utils/speech';
+import { PronunciationRow, WordDetails } from './WordDetails';
+
+interface ReviewViewProps {
+  activeBook: WordBook | null;
+  allWords: WordCard[];
+  settings: AppSettings;
+  todayKey: string;
+  modalOpen: boolean;
+  onCommitCard: (
+    updatedCard: WordCard,
+    logDelta: Partial<Omit<DailyLog, 'date'>>
+  ) => Promise<void>;
+  onUndoCard: (
+    previousCard: WordCard,
+    logDelta: Partial<Omit<DailyLog, 'date'>>
+  ) => Promise<void>;
+  onGoToLearn: () => void;
+}
+
+interface ReviewUndoEntry {
+  previousCard: WordCard;
+  previousQueue: string[];
+  previousRequeued: string[];
+  logDelta: Partial<Omit<DailyLog, 'date'>>;
+  incrementedDone: boolean;
+}
+
+export function ReviewView({
+  activeBook,
+  allWords,
+  settings,
+  todayKey,
+  modalOpen,
+  onCommitCard,
+  onUndoCard,
+  onGoToLearn,
+}: ReviewViewProps) {
+  const [scope, setScope] = useState<'all' | 'book'>(activeBook ? 'book' : 'all');
+  const [queueIds, setQueueIds] = useState<string[]>([]);
+  const [requeuedIds, setRequeuedIds] = useState<string[]>([]);
+  const [sessionTotal, setSessionTotal] = useState(0);
+  const [sessionDone, setSessionDone] = useState(0);
+  const [revealed, setRevealed] = useState(false);
+  const [undoStack, setUndoStack] = useState<ReviewUndoEntry[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const wordMap = useMemo(
+    () => new Map(allWords.map((w) => [w.id, w])),
+    [allWords]
+  );
+
+  const allDueWords = useMemo(
+    () =>
+      allWords
+        .filter((w) => isDueForReview(w, todayKey))
+        .sort((a, b) => (a.nextReviewDate ?? '').localeCompare(b.nextReviewDate ?? '')),
+    [allWords, todayKey]
+  );
+
+  const bookDueWords = useMemo(
+    () =>
+      activeBook
+        ? allDueWords.filter((w) => w.bookId === activeBook.id)
+        : [],
+    [activeBook, allDueWords]
+  );
+
+  const scopedDueWords = scope === 'book' && activeBook ? bookDueWords : allDueWords;
+
+  useEffect(() => {
+    const ids = scopedDueWords.map((w) => w.id);
+    setQueueIds(ids);
+    setRequeuedIds([]);
+    setSessionTotal(ids.length);
+    setSessionDone(0);
+    setRevealed(false);
+    setUndoStack([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope, activeBook?.id]);
+
+  const activeQueue = useMemo(
+    () => queueIds.filter((id) => wordMap.has(id)),
+    [queueIds, wordMap]
+  );
+
+  const currentCard = activeQueue.length > 0 ? wordMap.get(activeQueue[0]) ?? null : null;
+  const isRetryPass = currentCard ? requeuedIds.includes(currentCard.id) : false;
+
+  useEffect(() => {
+    if (currentCard && settings.autoSpeak) {
+      const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
+      speakWord(firstText, settings.speechLang, settings.speechRate);
+    }
+  }, [currentCard?.id, settings.autoSpeak, settings.speechLang, settings.speechRate]);
+
+  const handleRating = useCallback(
+    async (rating: ReviewRating) => {
+      if (!currentCard || busy) return;
+
+      const prevQueue = [...activeQueue];
+      const prevRequeued = [...requeuedIds];
+      const rest = activeQueue.slice(1);
+
+      if (isRetryPass) {
+        if (rating === 'known') {
+          setUndoStack((prev) => [
+            ...prev,
+            {
+              previousCard: currentCard,
+              previousQueue: prevQueue,
+              previousRequeued: prevRequeued,
+              logDelta: {},
+              incrementedDone: true,
+            },
+          ]);
+          setQueueIds(rest);
+          setRequeuedIds((prev) => prev.filter((id) => id !== currentCard.id));
+          setSessionDone((n) => n + 1);
+          setRevealed(false);
+        } else {
+          const insertAt = Math.min(3, rest.length);
+          setQueueIds([...rest.slice(0, insertAt), currentCard.id, ...rest.slice(insertAt)]);
+          setRevealed(false);
+        }
+        return;
+      }
+
+      setBusy(true);
+      try {
+        const { updatedCard, shouldRequeueInSession } = applyReviewRating(
+          currentCard,
+          rating,
+          todayKey,
+          settings.intervalMultiplier,
+          settings.masteryThresholdDays
+        );
+
+        const logDelta: Partial<Omit<DailyLog, 'date'>> = {
+          reviewed: 1,
+          forgot: rating === 'forgot' ? 1 : 0,
+          fuzzy: rating === 'fuzzy' ? 1 : 0,
+          known: rating === 'known' ? 1 : 0,
+        };
+
+        await onCommitCard(updatedCard, logDelta);
+
+        setUndoStack((prev) => [
+          ...prev,
+          {
+            previousCard: currentCard,
+            previousQueue: prevQueue,
+            previousRequeued: prevRequeued,
+            logDelta,
+            incrementedDone: !shouldRequeueInSession,
+          },
+        ]);
+
+        if (shouldRequeueInSession) {
+          const insertAt = Math.min(3, rest.length);
+          setQueueIds([...rest.slice(0, insertAt), currentCard.id, ...rest.slice(insertAt)]);
+          setRequeuedIds((prev) => [...prev, currentCard.id]);
+        } else {
+          setQueueIds(rest);
+          setSessionDone((n) => n + 1);
+        }
+        setRevealed(false);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      activeQueue,
+      busy,
+      currentCard,
+      isRetryPass,
+      onCommitCard,
+      requeuedIds,
+      settings.intervalMultiplier,
+      settings.masteryThresholdDays,
+      todayKey,
+    ]
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (undoStack.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const last = undoStack[undoStack.length - 1];
+      const hasLogChange = Object.values(last.logDelta).some((v) => (v ?? 0) !== 0);
+      if (hasLogChange) {
+        const reverseDelta: Partial<Omit<DailyLog, 'date'>> = {
+          reviewed: -(last.logDelta.reviewed ?? 0),
+          forgot: -(last.logDelta.forgot ?? 0),
+          fuzzy: -(last.logDelta.fuzzy ?? 0),
+          known: -(last.logDelta.known ?? 0),
+        };
+        await onUndoCard(last.previousCard, reverseDelta);
+      }
+      setUndoStack((prev) => prev.slice(0, -1));
+      setQueueIds(last.previousQueue);
+      setRequeuedIds(last.previousRequeued);
+      if (last.incrementedDone) {
+        setSessionDone((n) => Math.max(0, n - 1));
+      }
+      setRevealed(false);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, onUndoCard, undoStack]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (modalOpen) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'z' || e.key === 'Z') {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          void handleUndo();
+        }
+        return;
+      }
+
+      if (!currentCard) return;
+
+      if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
+        speakWord(firstText, settings.speechLang, settings.speechRate);
+        return;
+      }
+
+      if (!revealed) {
+        if (e.code === 'Space' || e.key === 'Enter') {
+          e.preventDefault();
+          setRevealed(true);
+        }
+        return;
+      }
+
+      if (e.key === '1') {
+        e.preventDefault();
+        void handleRating('forgot');
+      } else if (e.key === '2') {
+        e.preventDefault();
+        void handleRating('fuzzy');
+      } else if (e.key === '3' || e.key === 'Enter') {
+        e.preventDefault();
+        void handleRating('known');
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    currentCard,
+    handleRating,
+    handleUndo,
+    modalOpen,
+    revealed,
+    settings.speechLang,
+    settings.speechRate,
+    undoStack.length,
+  ]);
+
+  const upcomingSummary = useMemo(() => {
+    const future = allWords
+      .filter((w) => w.status !== 'new' && w.nextReviewDate && w.nextReviewDate > todayKey)
+      .sort((a, b) => (a.nextReviewDate ?? '').localeCompare(b.nextReviewDate ?? ''));
+    if (future.length === 0) return null;
+    const nextDate = future[0].nextReviewDate!;
+    const count = future.filter((w) => w.nextReviewDate === nextDate).length;
+    return { nextDate, count };
+  }, [allWords, todayKey]);
+
+  const progressPct =
+    sessionTotal > 0 ? Math.min(100, Math.round((sessionDone / sessionTotal) * 100)) : 100;
+
+  return (
+    <div className="study-wrap">
+      <div className="row-between">
+        <div className="segmented" role="tablist" aria-label="复习范围">
+          {activeBook && (
+            <button
+              type="button"
+              className={scope === 'book' ? 'active' : ''}
+              onClick={() => setScope('book')}
+            >
+              当前词书 ({bookDueWords.length})
+            </button>
+          )}
+          <button
+            type="button"
+            className={scope === 'all' ? 'active' : ''}
+            onClick={() => setScope('all')}
+          >
+            全部词书 ({allDueWords.length})
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-sm btn-subtle"
+          disabled={undoStack.length === 0 || busy}
+          onClick={() => void handleUndo()}
+          title="撤销上一词 (Z)"
+        >
+          <Undo2 size={15} />
+          撤销
+        </button>
+      </div>
+
+      {currentCard ? (
+        <>
+          <div className="stack-sm">
+            <div className="row-between" style={{ fontSize: 12, color: 'var(--muted)' }}>
+              <span>已完成 {sessionDone} / {sessionTotal}</span>
+              <span>队列剩余 {activeQueue.length} 词</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-fill review" style={{ width: `${progressPct}%` }} />
+            </div>
+          </div>
+
+          <article className="flashcard">
+            <div className="row-between">
+              {isRetryPass ? (
+                <span className="pill pill-warn">本轮重背巩固</span>
+              ) : (
+                <span className="pill pill-review">
+                  当前间隔 {Math.max(1, currentCard.intervalDays)} 天 · 记牢 {currentCard.reps} 次
+                </span>
+              )}
+              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                倍率 ×{settings.intervalMultiplier}
+              </span>
+            </div>
+
+            <div className="word-head">
+              <h2 className="word-text">{currentCard.word}</h2>
+              <PronunciationRow
+                card={currentCard}
+                speechLang={settings.speechLang}
+                speechRate={settings.speechRate}
+              />
+            </div>
+
+            {!revealed ? (
+              <button
+                type="button"
+                className="btn btn-review"
+                style={{ width: '100%', minHeight: 50 }}
+                onClick={() => setRevealed(true)}
+              >
+                <Eye size={18} />
+                显示答案与词典详情
+              </button>
+            ) : (
+              <div className="reveal-box">
+                <WordDetails
+                  card={currentCard}
+                  speechLang={settings.speechLang}
+                  speechRate={settings.speechRate}
+                  showChineseFirst={settings.showChineseFirst}
+                />
+
+                <div className="action-grid-3" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="rating-btn rating-forgot"
+                    disabled={busy}
+                    onClick={() => void handleRating('forgot')}
+                  >
+                    <span className="rating-title">忘记</span>
+                    <span className="rating-sub">
+                      {isRetryPass ? '本轮继续重背' : '重背 · 明日 1天'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="rating-btn rating-fuzzy"
+                    disabled={busy}
+                    onClick={() => void handleRating('fuzzy')}
+                  >
+                    <span className="rating-title">模糊</span>
+                    <span className="rating-sub">
+                      {isRetryPass
+                        ? '本轮继续巩固'
+                        : `重背 · 保持 ${Math.max(1, currentCard.intervalDays)} 天`}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="rating-btn rating-known"
+                    disabled={busy}
+                    onClick={() => void handleRating('known')}
+                  >
+                    <span className="rating-title">认识</span>
+                    <span className="rating-sub">
+                      {isRetryPass
+                        ? '完成本轮巩固'
+                        : `${calcNextInterval(
+                            currentCard.intervalDays,
+                            settings.intervalMultiplier
+                          )} 天后复习`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </article>
+
+          <div className="kbd-hint">
+            快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · R 发音 · Z 撤销
+          </div>
+        </>
+      ) : (
+        <div className="card empty-state">
+          <CheckCircle2 size={46} color="var(--review)" />
+          <div style={{ fontSize: 20, fontWeight: 800 }}>
+            {scope === 'book' && allDueWords.length > 0
+              ? '当前词书今日复习已清空'
+              : '今日到期复习已全部完成！'}
+          </div>
+          <div style={{ color: 'var(--muted)', fontSize: 14, maxWidth: 440 }}>
+            {upcomingSummary
+              ? `下次复习安排在 ${formatShortDate(upcomingSummary.nextDate, todayKey)}（${upcomingSummary.nextDate}），届时有 ${upcomingSummary.count} 个单词到期。`
+              : '你还没有已学过的复习卡片，先去「学新词」模块背几个单词吧！'}
+          </div>
+          <div className="row-wrap" style={{ justifyContent: 'center', marginTop: 6 }}>
+            {scope === 'book' && allDueWords.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-review"
+                onClick={() => setScope('all')}
+              >
+                <RotateCw size={16} />
+                复习其他词书 ({allDueWords.length})
+              </button>
+            )}
+            <button type="button" className="btn btn-learn" onClick={onGoToLearn}>
+              前往学习新词
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
