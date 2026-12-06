@@ -288,7 +288,7 @@ export function computeStreak(logs: DailyLog[], todayKey: string): number {
  * Determine whether a word is considered a hard/starred word for focused drilling.
  */
 export function isHardWord(card: WordCard): boolean {
-  return Boolean(card.starred) || card.lapses >= 2;
+  return Boolean(card.starred) || (card.lapses >= 2 && card.status !== 'mastered');
 }
 
 /**

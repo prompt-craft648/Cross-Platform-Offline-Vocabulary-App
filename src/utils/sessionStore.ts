@@ -8,7 +8,7 @@ export interface LearnSessionSnapshot {
   sessionDone: number;
   extraQuota: number;
   hardWordIds: string[];
-  startedAt: number;
+  elapsedMs: number;
 }
 
 export interface ReviewSessionSnapshot {
@@ -20,7 +20,7 @@ export interface ReviewSessionSnapshot {
   sessionTotal: number;
   sessionDone: number;
   missedWordIds: string[];
-  startedAt: number;
+  elapsedMs: number;
 }
 
 const LEARN_KEY_PREFIX = 'word-app:learn-session:';
@@ -57,7 +57,7 @@ export function loadLearnSession(
       sessionDone: typeof parsed.sessionDone === 'number' ? parsed.sessionDone : 0,
       extraQuota: typeof parsed.extraQuota === 'number' ? parsed.extraQuota : 0,
       hardWordIds: Array.isArray(parsed.hardWordIds) ? parsed.hardWordIds : [],
-      startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : Date.now(),
+      elapsedMs: typeof parsed.elapsedMs === 'number' && parsed.elapsedMs >= 0 ? parsed.elapsedMs : 0,
     };
   } catch {
     return null;
@@ -108,7 +108,7 @@ export function loadReviewSession(
       sessionTotal: typeof parsed.sessionTotal === 'number' ? parsed.sessionTotal : parsed.queueIds.length,
       sessionDone: typeof parsed.sessionDone === 'number' ? parsed.sessionDone : 0,
       missedWordIds: Array.isArray(parsed.missedWordIds) ? parsed.missedWordIds : [],
-      startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : Date.now(),
+      elapsedMs: typeof parsed.elapsedMs === 'number' && parsed.elapsedMs >= 0 ? parsed.elapsedMs : 0,
     };
   } catch {
     return null;

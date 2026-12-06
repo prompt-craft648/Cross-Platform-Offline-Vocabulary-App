@@ -334,6 +334,40 @@ export function validateBackupPayload(raw: unknown): raw is BackupPayload {
     return false;
   }
   if (!obj.settings || typeof obj.settings !== 'object') return false;
+
+  for (const b of obj.books) {
+    if (!b || typeof b !== 'object') return false;
+    const rec = b as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !rec.id.trim() || typeof rec.name !== 'string' || !rec.name.trim()) {
+      return false;
+    }
+  }
+
+  for (const w of obj.words) {
+    if (!w || typeof w !== 'object') return false;
+    const rec = w as Record<string, unknown>;
+    if (
+      typeof rec.id !== 'string' ||
+      !rec.id.trim() ||
+      typeof rec.bookId !== 'string' ||
+      !rec.bookId.trim() ||
+      typeof rec.word !== 'string' ||
+      !rec.word.trim() ||
+      typeof rec.meaning !== 'string' ||
+      !rec.meaning.trim()
+    ) {
+      return false;
+    }
+  }
+
+  for (const l of obj.dailyLogs) {
+    if (!l || typeof l !== 'object') return false;
+    const rec = l as Record<string, unknown>;
+    if (typeof rec.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.date)) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -341,6 +375,9 @@ export async function importAllData(payload: BackupPayload): Promise<void> {
   if (!validateBackupPayload(payload)) {
     throw new Error('备份文件格式无效');
   }
+  // Pre-normalize before clearing existing database stores
+  const normalizedWords = payload.words.map((w) => normalizeWordCard(w));
+
   const db = await openDb();
   const tx = db.transaction(
     [STORE_BOOKS, STORE_WORDS, STORE_LOGS, STORE_SETTINGS],
@@ -357,7 +394,7 @@ export async function importAllData(payload: BackupPayload): Promise<void> {
   logStore.clear();
 
   for (const b of payload.books) bookStore.put(b);
-  for (const w of payload.words) wordStore.put(normalizeWordCard(w));
+  for (const w of normalizedWords) wordStore.put(w);
   for (const l of payload.dailyLogs) logStore.put(l);
 
   const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...payload.settings };

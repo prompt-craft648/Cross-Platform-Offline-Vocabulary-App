@@ -41,6 +41,7 @@ import { PronunciationRow, WordDetails } from './WordDetails';
 interface ReviewViewProps {
   activeBook: WordBook | null;
   allWords: WordCard[];
+  todayLog: DailyLog;
   settings: AppSettings;
   todayKey: string;
   modalOpen: boolean;
@@ -70,6 +71,7 @@ interface ReviewUndoEntry {
 export function ReviewView({
   activeBook,
   allWords,
+  todayLog,
   settings,
   todayKey,
   modalOpen,
@@ -88,7 +90,9 @@ export function ReviewView({
   const [missedWordIds, setMissedWordIds] = useState<string[]>([]);
   const [sessionTotal, setSessionTotal] = useState(0);
   const [sessionDone, setSessionDone] = useState(0);
-  const [startedAt, setStartedAt] = useState<number>(() => Date.now());
+  const [extraReviewQuota, setExtraReviewQuota] = useState(0);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const lastTickRef = useRef<number>(Date.now());
 
   const [revealed, setRevealed] = useState(false);
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
@@ -140,10 +144,32 @@ export function ReviewView({
 
   const bookKey = activeBook?.id ?? null;
 
+  const bumpElapsed = useCallback(() => {
+    const now = Date.now();
+    const delta = Math.min(60_000, Math.max(0, now - lastTickRef.current));
+    lastTickRef.current = now;
+    if (delta > 0) {
+      setElapsedMs((prev) => prev + delta);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        bumpElapsed();
+      } else if (document.visibilityState === 'visible') {
+        lastTickRef.current = Date.now();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [bumpElapsed]);
+
   // Restore or initialize review queue when scope, book, or todayKey changes
   useEffect(() => {
     const sessionKey = `${scope}:${bookKey ?? 'none'}:${todayKey}`;
     hydratedKeyRef.current = sessionKey;
+    setExtraReviewQuota(0);
 
     const saved = loadReviewSession(scope, bookKey, todayKey);
     if (saved) {
@@ -154,7 +180,8 @@ export function ReviewView({
         setMissedWordIds(saved.missedWordIds);
         setSessionTotal(Math.max(saved.sessionTotal, validIds.length + saved.sessionDone));
         setSessionDone(saved.sessionDone);
-        setStartedAt(saved.startedAt);
+        setElapsedMs(saved.elapsedMs);
+        lastTickRef.current = Date.now();
         setRevealed(false);
         setSpellResult(null);
         setUndoStack([]);
@@ -163,13 +190,18 @@ export function ReviewView({
       clearReviewSession(scope, bookKey);
     }
 
-    const ids = scopedWords.map((w) => w.id);
+    const limit =
+      scope !== 'hard' && settings.dailyReviewLimit > 0
+        ? Math.max(0, settings.dailyReviewLimit - todayLog.reviewed)
+        : scopedWords.length;
+    const ids = scopedWords.slice(0, limit).map((w) => w.id);
     setQueueIds(ids);
     setRequeuedIds([]);
     setMissedWordIds([]);
     setSessionTotal(ids.length);
     setSessionDone(0);
-    setStartedAt(Date.now());
+    setElapsedMs(0);
+    lastTickRef.current = Date.now();
     setRevealed(false);
     setSpellResult(null);
     setUndoStack([]);
@@ -199,17 +231,17 @@ export function ReviewView({
       sessionTotal,
       sessionDone,
       missedWordIds,
-      startedAt,
+      elapsedMs,
     });
   }, [
     activeQueue,
     bookKey,
+    elapsedMs,
     missedWordIds,
     requeuedIds,
     scope,
     sessionDone,
     sessionTotal,
-    startedAt,
     todayKey,
   ]);
 
@@ -234,7 +266,8 @@ export function ReviewView({
       setMissedWordIds([]);
       setSessionTotal(validIds.length);
       setSessionDone(0);
-      setStartedAt(Date.now());
+      setElapsedMs(0);
+      lastTickRef.current = Date.now();
       setRevealed(false);
       setSpellResult(null);
       setUndoStack([]);
@@ -245,6 +278,7 @@ export function ReviewView({
   const handleRating = useCallback(
     async (rating: ReviewRating) => {
       if (!currentCard || busy) return;
+      bumpElapsed();
 
       const prevQueue = [...activeQueue];
       const prevRequeued = [...requeuedIds];
@@ -530,6 +564,7 @@ export function ReviewView({
             className={`flashcard ${!revealed && studyMode !== 'spell' ? 'tap-reveal' : ''}`}
             onClick={() => {
               if (!revealed && studyMode !== 'spell') {
+                bumpElapsed();
                 setRevealed(true);
               }
             }}
@@ -596,7 +631,12 @@ export function ReviewView({
                 speechLang={settings.speechLang}
                 speechRate={settings.speechRate}
                 onChecked={(res) => {
+                  bumpElapsed();
                   setSpellResult(res);
+                  setRevealed(true);
+                }}
+                onSkip={() => {
+                  bumpElapsed();
                   setRevealed(true);
                 }}
               />
@@ -621,64 +661,69 @@ export function ReviewView({
             )}
           </article>
 
-          <div className="study-sticky-bar">
-            {!revealed ? (
-              <button
-                type="button"
-                className="btn btn-review"
-                style={{ width: '100%', minHeight: 48 }}
-                onClick={() => setRevealed(true)}
-              >
-                <Eye size={18} />
-                显示答案与词典详情
-              </button>
-            ) : (
-              <div className="action-grid-3">
+          {(revealed || studyMode !== 'spell') && (
+            <div className="study-sticky-bar">
+              {!revealed ? (
                 <button
                   type="button"
-                  className="rating-btn rating-forgot"
-                  disabled={busy}
-                  onClick={() => void handleRating('forgot')}
+                  className="btn btn-review"
+                  style={{ width: '100%', minHeight: 48 }}
+                  onClick={() => {
+                    bumpElapsed();
+                    setRevealed(true);
+                  }}
                 >
-                  <span className="rating-title">忘记</span>
-                  <span className="rating-sub">
-                    {isRetryPass || isHardReinforceOnly ? '本轮继续重背' : '重背 · 明日 1天'}
-                  </span>
+                  <Eye size={18} />
+                  显示答案与词典详情
                 </button>
+              ) : (
+                <div className="action-grid-3">
+                  <button
+                    type="button"
+                    className="rating-btn rating-forgot"
+                    disabled={busy}
+                    onClick={() => void handleRating('forgot')}
+                  >
+                    <span className="rating-title">忘记</span>
+                    <span className="rating-sub">
+                      {isRetryPass || isHardReinforceOnly ? '本轮继续重背' : '重背 · 明日 1天'}
+                    </span>
+                  </button>
 
-                <button
-                  type="button"
-                  className="rating-btn rating-fuzzy"
-                  disabled={busy}
-                  onClick={() => void handleRating('fuzzy')}
-                >
-                  <span className="rating-title">模糊</span>
-                  <span className="rating-sub">
-                    {isRetryPass || isHardReinforceOnly
-                      ? '本轮继续巩固'
-                      : `重背 · 保持 ${Math.max(1, currentCard.intervalDays)} 天`}
-                  </span>
-                </button>
+                  <button
+                    type="button"
+                    className="rating-btn rating-fuzzy"
+                    disabled={busy}
+                    onClick={() => void handleRating('fuzzy')}
+                  >
+                    <span className="rating-title">模糊</span>
+                    <span className="rating-sub">
+                      {isRetryPass || isHardReinforceOnly
+                        ? '本轮继续巩固'
+                        : `重背 · 保持 ${Math.max(1, currentCard.intervalDays)} 天`}
+                    </span>
+                  </button>
 
-                <button
-                  type="button"
-                  className="rating-btn rating-known"
-                  disabled={busy}
-                  onClick={() => void handleRating('known')}
-                >
-                  <span className="rating-title">认识</span>
-                  <span className="rating-sub">
-                    {isRetryPass || isHardReinforceOnly
-                      ? '完成本轮巩固'
-                      : `${calcNextInterval(
-                          currentCard.intervalDays,
-                          settings.intervalMultiplier
-                        )} 天后复习`}
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
+                  <button
+                    type="button"
+                    className="rating-btn rating-known"
+                    disabled={busy}
+                    onClick={() => void handleRating('known')}
+                  >
+                    <span className="rating-title">认识</span>
+                    <span className="rating-sub">
+                      {isRetryPass || isHardReinforceOnly
+                        ? '完成本轮巩固'
+                        : `${calcNextInterval(
+                            currentCard.intervalDays,
+                            settings.intervalMultiplier
+                          )} 天后复习`}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="kbd-hint">
             快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · R 发音 · Z 撤销
@@ -692,13 +737,17 @@ export function ReviewView({
               ? hardWords.length === 0
                 ? '暂无星标或高频遗忘难词'
                 : '本轮难词强化已完成！'
+              : scopedWords.length > 0 && settings.dailyReviewLimit > 0
+              ? `今日复习上限已完成（还有 ${scopedWords.length} 个到期词）`
               : scope === 'book' && allDueWords.length > 0
               ? '当前词书今日复习已清空'
               : '今日到期复习已全部完成！'}
           </div>
           <div style={{ color: 'var(--muted)', fontSize: 14, maxWidth: 440 }}>
             {scope === 'hard'
-              ? '背单词时点击「星标难词」，或复习遗忘 ≥ 2 次的词会自动进入这里。'
+              ? '背单词时点击「星标难词」，或复习遗忘 ≥ 2 次且未掌握的词会自动进入这里。'
+              : scopedWords.length > 0 && settings.dailyReviewLimit > 0
+              ? `你已达成今日 ${settings.dailyReviewLimit + extraReviewQuota} 次复习上限，可点击下方按钮继续加练，或明天再继续。`
               : upcomingSummary
               ? `下次复习安排在 ${formatShortDate(upcomingSummary.nextDate, todayKey)}（${upcomingSummary.nextDate}），届时有 ${upcomingSummary.count} 个单词到期。`
               : '你还没有已学过的复习卡片，先去「学新词」模块背几个单词吧！'}
@@ -707,7 +756,7 @@ export function ReviewView({
           <SessionSummaryCard
             title="本轮复习小结"
             doneCount={sessionDone}
-            elapsedMs={Date.now() - startedAt}
+            elapsedMs={elapsedMs}
             missedWords={missedWords}
             speechLang={settings.speechLang}
             speechRate={settings.speechRate}
@@ -719,7 +768,48 @@ export function ReviewView({
           />
 
           <div className="row-wrap" style={{ justifyContent: 'center', marginTop: 6 }}>
-            {scope === 'book' && allDueWords.length > 0 && (
+            {scope !== 'hard' && scopedWords.length > 0 && settings.dailyReviewLimit > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-review"
+                  onClick={() => {
+                    const batch = scopedWords.slice(0, 20).map((w) => w.id);
+                    setExtraReviewQuota((q) => q + batch.length);
+                    setQueueIds(batch);
+                    setRequeuedIds([]);
+                    setMissedWordIds([]);
+                    setSessionTotal(batch.length);
+                    setSessionDone(0);
+                    setElapsedMs(0);
+                    lastTickRef.current = Date.now();
+                  }}
+                >
+                  <RotateCw size={16} />
+                  继续多复习 {Math.min(20, scopedWords.length)} 词
+                </button>
+                {scopedWords.length > 20 && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    onClick={() => {
+                      const batch = scopedWords.map((w) => w.id);
+                      setExtraReviewQuota((q) => q + batch.length);
+                      setQueueIds(batch);
+                      setRequeuedIds([]);
+                      setMissedWordIds([]);
+                      setSessionTotal(batch.length);
+                      setSessionDone(0);
+                      setElapsedMs(0);
+                      lastTickRef.current = Date.now();
+                    }}
+                  >
+                    全部刷完 ({scopedWords.length})
+                  </button>
+                )}
+              </>
+            )}
+            {scope === 'book' && scopedWords.length === 0 && allDueWords.length > 0 && (
               <button
                 type="button"
                 className="btn btn-review"

@@ -33,7 +33,12 @@ import {
   type WordCard,
 } from './types/models';
 import { getLocalDateKey } from './utils/date';
-import { subscribePwaStatus, type PwaOfflineStatus } from './utils/pwaStatus';
+import {
+  applyPwaUpdate,
+  subscribePwaStatus,
+  subscribePwaUpdate,
+  type PwaOfflineStatus,
+} from './utils/pwaStatus';
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -51,6 +56,7 @@ export function App() {
   const [showImport, setShowImport] = useState(false);
   const [toast, setToast] = useState('');
   const [pwaStatus, setPwaStatus] = useState<PwaOfflineStatus>('checking');
+  const [pwaNeedRefresh, setPwaNeedRefresh] = useState(false);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [books, setBooks] = useState<WordBook[]>([]);
@@ -83,13 +89,20 @@ export function App() {
 
   useEffect(() => {
     let prev: PwaOfflineStatus | null = null;
-    return subscribePwaStatus((next) => {
+    const unsubStatus = subscribePwaStatus((next) => {
       setPwaStatus(next);
       if (prev === 'checking' && next === 'ready') {
         notify('离线缓存已就绪，添加到主屏幕后可彻底断网使用');
       }
       prev = next;
     });
+    const unsubUpdate = subscribePwaUpdate((need) => {
+      setPwaNeedRefresh(need);
+    });
+    return () => {
+      unsubStatus();
+      unsubUpdate();
+    };
   }, [notify]);
 
   useEffect(() => {
@@ -172,18 +185,25 @@ export function App() {
     return Math.max(0, Math.min(unseen, settings.dailyNewLimit - todayLog.newLearned));
   }, [activeBookWords, settings.dailyNewLimit, todayLog.newLearned]);
 
-  const reviewBadge = useMemo(
-    () => words.filter((w) => isDueForReview(w, todayKey)).length,
-    [todayKey, words]
-  );
+  const reviewBadge = useMemo(() => {
+    const due = words.filter((w) => isDueForReview(w, todayKey)).length;
+    if (settings.dailyReviewLimit > 0) {
+      return Math.max(0, Math.min(due, settings.dailyReviewLimit - todayLog.reviewed));
+    }
+    return due;
+  }, [settings.dailyReviewLimit, todayKey, todayLog.reviewed, words]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
       const next = { ...settings, ...patch };
       setSettings(next);
-      await saveSettings(next);
+      try {
+        await saveSettings(next);
+      } catch {
+        notify('本地设置保存失败，请检查设备存储空间');
+      }
     },
-    [settings]
+    [notify, settings]
   );
 
   const handleSelectBook = useCallback(
@@ -197,21 +217,26 @@ export function App() {
 
   const handleCommitCard = useCallback(
     async (updatedCard: WordCard, logDelta: Partial<Omit<DailyLog, 'date'>>) => {
-      await saveWord(updatedCard);
-      setWords((prev) => prev.map((w) => (w.id === updatedCard.id ? updatedCard : w)));
+      try {
+        await saveWord(updatedCard);
+        setWords((prev) => prev.map((w) => (w.id === updatedCard.id ? updatedCard : w)));
 
-      const hasDelta = Object.values(logDelta).some((v) => (v ?? 0) !== 0);
-      if (hasDelta) {
-        const updatedLog = await incrementDailyLog(todayKey, logDelta);
-        setDailyLogs((prev) => {
-          const exists = prev.some((l) => l.date === todayKey);
-          return exists
-            ? prev.map((l) => (l.date === todayKey ? updatedLog : l))
-            : [...prev, updatedLog];
-        });
+        const hasDelta = Object.values(logDelta).some((v) => (v ?? 0) !== 0);
+        if (hasDelta) {
+          const updatedLog = await incrementDailyLog(todayKey, logDelta);
+          setDailyLogs((prev) => {
+            const exists = prev.some((l) => l.date === todayKey);
+            return exists
+              ? prev.map((l) => (l.date === todayKey ? updatedLog : l))
+              : [...prev, updatedLog];
+          });
+        }
+      } catch (err) {
+        notify('本地数据保存失败，请检查设备存储空间');
+        throw err;
       }
     },
-    [todayKey]
+    [notify, todayKey]
   );
 
   const handleCreateBook = useCallback(
@@ -224,49 +249,62 @@ export function App() {
         createdAt: now,
         updatedAt: now,
       };
-      await saveBook(book);
-      setBooks((prev) => [...prev, book]);
-      await handleUpdateSettings({ activeBookId: book.id });
-      notify(`已创建词书：${name}`);
-      return book;
+      try {
+        await saveBook(book);
+        setBooks((prev) => [...prev, book]);
+        await handleUpdateSettings({ activeBookId: book.id });
+        notify(`已创建词书：${name}`);
+        return book;
+      } catch (err) {
+        notify('创建词书失败，请检查本地存储空间');
+        throw err;
+      }
     },
     [handleUpdateSettings, notify]
   );
 
   const handleResetBook = useCallback(
     async (bookId: string) => {
-      await resetBookProgress(bookId);
-      setWords((prev) =>
-        prev.map((w) =>
-          w.bookId === bookId
-            ? {
-                ...w,
-                status: 'new',
-                intervalDays: 0,
-                reps: 0,
-                lapses: 0,
-                nextReviewDate: null,
-                learnedDate: null,
-                lastReviewedAt: null,
-              }
-            : w
-        )
-      );
-      notify('已重置该词书进度');
+      try {
+        await resetBookProgress(bookId);
+        setWords((prev) =>
+          prev.map((w) =>
+            w.bookId === bookId
+              ? {
+                  ...w,
+                  status: 'new',
+                  intervalDays: 0,
+                  reps: 0,
+                  lapses: 0,
+                  nextReviewDate: null,
+                  learnedDate: null,
+                  lastReviewedAt: null,
+                }
+              : w
+          )
+        );
+        notify('已重置该词书进度');
+      } catch {
+        notify('重置进度失败，请重试');
+      }
     },
     [notify]
   );
 
   const handleDeleteBook = useCallback(
     async (bookId: string) => {
-      await deleteBook(bookId);
-      const nextBooks = books.filter((b) => b.id !== bookId);
-      setBooks(nextBooks);
-      setWords((prev) => prev.filter((w) => w.bookId !== bookId));
-      if (settings.activeBookId === bookId) {
-        await handleUpdateSettings({ activeBookId: nextBooks[0]?.id ?? null });
+      try {
+        await deleteBook(bookId);
+        const nextBooks = books.filter((b) => b.id !== bookId);
+        setBooks(nextBooks);
+        setWords((prev) => prev.filter((w) => w.bookId !== bookId));
+        if (settings.activeBookId === bookId) {
+          await handleUpdateSettings({ activeBookId: nextBooks[0]?.id ?? null });
+        }
+        notify('已删除词书');
+      } catch {
+        notify('删除词书失败，请重试');
       }
-      notify('已删除词书');
     },
     [books, handleUpdateSettings, notify, settings.activeBookId]
   );
@@ -296,36 +334,56 @@ export function App() {
         lastReviewedAt: null,
         createdAt: Date.now(),
       });
-      await saveWord(card);
-      setWords((prev) => [...prev, card]);
-      notify(`已添加单词：${entry.word}`);
+      try {
+        await saveWord(card);
+        setWords((prev) => [...prev, card]);
+        notify(`已添加单词：${entry.word}`);
+      } catch {
+        notify('添加单词失败，请检查本地存储空间');
+      }
     },
     [notify]
   );
 
   const handleDeleteWord = useCallback(
     async (wordId: string) => {
-      await deleteWord(wordId);
-      setWords((prev) => prev.filter((w) => w.id !== wordId));
-      notify('已删除单词');
+      try {
+        await deleteWord(wordId);
+        setWords((prev) => prev.filter((w) => w.id !== wordId));
+        notify('已删除单词');
+      } catch {
+        notify('删除单词失败，请重试');
+      }
     },
     [notify]
   );
 
-  const handleUpdateWord = useCallback(async (updated: WordCard) => {
-    const normalized = normalizeWordCard(updated);
-    await saveWord(normalized);
-    setWords((prev) => prev.map((w) => (w.id === normalized.id ? normalized : w)));
-  }, []);
+  const handleUpdateWord = useCallback(
+    async (updated: WordCard) => {
+      const normalized = normalizeWordCard(updated);
+      try {
+        await saveWord(normalized);
+        setWords((prev) => prev.map((w) => (w.id === normalized.id ? normalized : w)));
+      } catch (err) {
+        notify('更新单词失败，请检查本地存储空间');
+        throw err;
+      }
+    },
+    [notify]
+  );
 
   const handleRenameBook = useCallback(
     async (bookId: string, name: string) => {
       const target = books.find((b) => b.id === bookId);
       if (!target) return;
       const updated = { ...target, name, updatedAt: Date.now() };
-      await saveBook(updated);
-      setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
-      notify(`已重命名为：${name}`);
+      try {
+        await saveBook(updated);
+        setBooks((prev) => prev.map((b) => (b.id === bookId ? updated : b)));
+        notify(`已重命名为：${name}`);
+      } catch {
+        notify('重命名失败，请重试');
+      }
     },
     [books, notify]
   );
@@ -465,18 +523,24 @@ export function App() {
   );
 
   const handleExportBackup = useCallback(async () => {
-    const payload = await exportAllData();
-    const json = JSON.stringify(payload, null, 2);
-    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `倍增词典备份-${todayKey}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    await handleUpdateSettings({ lastBackupAt: Date.now() });
-    notify('已导出本地备份文件');
-  }, [handleUpdateSettings, notify, todayKey]);
+    try {
+      const nextSettings: AppSettings = { ...settings, lastBackupAt: Date.now() };
+      await saveSettings(nextSettings);
+      setSettings(nextSettings);
+      const payload = await exportAllData();
+      const json = JSON.stringify(payload, null, 2);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `倍增词典备份-${todayKey}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('已导出本地备份文件');
+    } catch {
+      notify('导出备份失败，请重试');
+    }
+  }, [notify, settings, todayKey]);
 
   const handleImportBackup = useCallback(
     async (file: File) => {
@@ -567,6 +631,7 @@ export function App() {
         <ReviewView
           activeBook={activeBook}
           allWords={words}
+          todayLog={todayLog}
           settings={settings}
           todayKey={todayKey}
           modalOpen={showImport}
@@ -617,6 +682,28 @@ export function App() {
           onClose={() => setShowImport(false)}
           onImport={handleImportSubmit}
         />
+      )}
+
+      {pwaNeedRefresh && (
+        <div className="pwa-update-banner" role="status">
+          <span>发现新版本，更新不影响本地词书与学习记录</span>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-learn"
+              onClick={() => applyPwaUpdate()}
+            >
+              立即更新
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-subtle"
+              onClick={() => setPwaNeedRefresh(false)}
+            >
+              稍后
+            </button>
+          </div>
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

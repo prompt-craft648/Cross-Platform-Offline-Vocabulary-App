@@ -235,7 +235,8 @@ export function DashboardView({
                   </div>
                   <div style={{ textAlign: 'right', fontSize: 13, color: 'var(--muted)' }}>
                     <div>
-                      今日已复习 <strong style={{ color: 'var(--text)' }}>{todayLog.reviewed}</strong> 次
+                      今日已复习 <strong style={{ color: 'var(--text)' }}>{todayLog.reviewed}</strong>
+                      {settings.dailyReviewLimit > 0 ? ` / ${settings.dailyReviewLimit}` : ''} 次
                     </div>
                     <div>认识后间隔 ×{settings.intervalMultiplier}</div>
                   </div>

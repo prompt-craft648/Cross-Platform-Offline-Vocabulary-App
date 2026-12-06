@@ -116,6 +116,25 @@ export function SettingsView({
           </div>
 
           <div>
+            <label className="field-label" htmlFor="daily-review-limit">
+              每日复习上限（0 为不限）
+            </label>
+            <input
+              id="daily-review-limit"
+              type="number"
+              min={0}
+              max={1000}
+              className="input"
+              value={settings.dailyReviewLimit}
+              onChange={(e) => {
+                const raw = Number(e.target.value);
+                const v = Number.isNaN(raw) ? 100 : Math.max(0, Math.min(1000, raw));
+                void onUpdateSettings({ dailyReviewLimit: v });
+              }}
+            />
+          </div>
+
+          <div>
             <label className="field-label" htmlFor="multiplier-select">
               复习间隔倍率
             </label>

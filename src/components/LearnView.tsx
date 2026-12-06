@@ -90,7 +90,8 @@ export function LearnView({
   const [sessionTotal, setSessionTotal] = useState(0);
   const [sessionDone, setSessionDone] = useState(0);
   const [hardWordIds, setHardWordIds] = useState<string[]>([]);
-  const [startedAt, setStartedAt] = useState<number>(() => Date.now());
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const lastTickRef = useRef<number>(Date.now());
   const [drillMode, setDrillMode] = useState(false);
 
   const [revealed, setRevealed] = useState(false);
@@ -104,6 +105,35 @@ export function LearnView({
     [bookWords]
   );
 
+  const missedWords = useMemo(
+    () =>
+      hardWordIds
+        .map((id) => wordMap.get(id))
+        .filter((w): w is WordCard => Boolean(w)),
+    [hardWordIds, wordMap]
+  );
+
+  const bumpElapsed = useCallback(() => {
+    const now = Date.now();
+    const delta = Math.min(60_000, Math.max(0, now - lastTickRef.current));
+    lastTickRef.current = now;
+    if (delta > 0) {
+      setElapsedMs((prev) => prev + delta);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        bumpElapsed();
+      } else if (document.visibilityState === 'visible') {
+        lastTickRef.current = Date.now();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [bumpElapsed]);
+
   const learnRepeats = Math.max(1, settings.learnRepeats || 3);
 
   const startBatch = useCallback(
@@ -116,7 +146,8 @@ export function LearnView({
       setSessionTotal(nextItems.length);
       setSessionDone(0);
       setHardWordIds([]);
-      setStartedAt(Date.now());
+      setElapsedMs(0);
+      lastTickRef.current = Date.now();
       setRevealed(false);
       setSpellResult(null);
       setUndoStack([]);
@@ -132,7 +163,8 @@ export function LearnView({
     setSessionTotal(validIds.length);
     setSessionDone(0);
     setHardWordIds([]);
-    setStartedAt(Date.now());
+    setElapsedMs(0);
+    lastTickRef.current = Date.now();
     setRevealed(false);
     setSpellResult(null);
     setUndoStack([]);
@@ -162,7 +194,8 @@ export function LearnView({
         setSessionTotal(Math.max(saved.sessionTotal, validQueue.length + saved.sessionDone));
         setSessionDone(saved.sessionDone);
         setHardWordIds(saved.hardWordIds);
-        setStartedAt(saved.startedAt);
+        setElapsedMs(saved.elapsedMs);
+        lastTickRef.current = Date.now();
         setRevealed(false);
         setSpellResult(null);
         setUndoStack([]);
@@ -180,7 +213,8 @@ export function LearnView({
     setSessionTotal(initialItems.length);
     setSessionDone(0);
     setHardWordIds([]);
-    setStartedAt(Date.now());
+    setElapsedMs(0);
+    lastTickRef.current = Date.now();
     setRevealed(false);
     setSpellResult(null);
     setUndoStack([]);
@@ -210,17 +244,17 @@ export function LearnView({
       sessionDone,
       extraQuota,
       hardWordIds,
-      startedAt,
+      elapsedMs,
     });
   }, [
     activeBook,
     activeQueue,
     drillMode,
+    elapsedMs,
     extraQuota,
     hardWordIds,
     sessionDone,
     sessionTotal,
-    startedAt,
     todayKey,
   ]);
 
@@ -243,6 +277,7 @@ export function LearnView({
   const handleStep = useCallback(
     async (outcome: 'remember' | 'again' | 'known_already') => {
       if (!currentCard || !currentItem || busy) return;
+      bumpElapsed();
 
       const prevQueue = [...activeQueue];
       const prevHardIds = [...hardWordIds];
@@ -437,14 +472,6 @@ export function LearnView({
     ? calcLearnSessionGap(currentItem.stage, settings.intervalMultiplier)
     : 2;
 
-  const missedWords = useMemo(
-    () =>
-      hardWordIds
-        .map((id) => wordMap.get(id))
-        .filter((w): w is WordCard => Boolean(w)),
-    [hardWordIds, wordMap]
-  );
-
   const studyMode = settings.studyMode;
   const showWordOnFront = revealed || studyMode === 'en-to-zh';
 
@@ -493,6 +520,7 @@ export function LearnView({
             className={`flashcard ${!revealed && studyMode !== 'spell' ? 'tap-reveal' : ''}`}
             onClick={() => {
               if (!revealed && studyMode !== 'spell') {
+                bumpElapsed();
                 setRevealed(true);
               }
             }}
@@ -576,7 +604,12 @@ export function LearnView({
                 speechLang={settings.speechLang}
                 speechRate={settings.speechRate}
                 onChecked={(res) => {
+                  bumpElapsed();
                   setSpellResult(res);
+                  setRevealed(true);
+                }}
+                onSkip={() => {
+                  bumpElapsed();
                   setRevealed(true);
                 }}
               />
@@ -602,69 +635,74 @@ export function LearnView({
           </article>
 
           {/* Sticky Mobile / Inline Desktop Action Bar */}
-          <div className="study-sticky-bar">
-            {!revealed ? (
-              <button
-                type="button"
-                className="btn btn-learn"
-                style={{ width: '100%', minHeight: 48 }}
-                onClick={() => setRevealed(true)}
-              >
-                <Eye size={18} />
-                查看释义与词典详情
-              </button>
-            ) : (
-              <div className="stack-sm">
-                <div className="action-grid-2">
-                  <button
-                    type="button"
-                    className="rating-btn rating-learn-again"
-                    disabled={busy}
-                    onClick={() => void handleStep('again')}
-                  >
-                    <span
-                      className="rating-title"
-                      style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+          {(revealed || studyMode !== 'spell') && (
+            <div className="study-sticky-bar">
+              {!revealed ? (
+                <button
+                  type="button"
+                  className="btn btn-learn"
+                  style={{ width: '100%', minHeight: 48 }}
+                  onClick={() => {
+                    bumpElapsed();
+                    setRevealed(true);
+                  }}
+                >
+                  <Eye size={18} />
+                  查看释义与词典详情
+                </button>
+              ) : (
+                <div className="stack-sm">
+                  <div className="action-grid-2">
+                    <button
+                      type="button"
+                      className="rating-btn rating-learn-again"
+                      disabled={busy}
+                      onClick={() => void handleStep('again')}
                     >
-                      <RotateCcw size={15} />
-                      没记住 · 重来
-                    </span>
-                    <span className="rating-sub">进度重置 · 隔 1 词重现</span>
-                  </button>
+                      <span
+                        className="rating-title"
+                        style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                      >
+                        <RotateCcw size={15} />
+                        没记住 · 重来
+                      </span>
+                      <span className="rating-sub">进度重置 · 隔 1 词重现</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    className="rating-btn rating-learn-main"
-                    disabled={busy}
-                    onClick={() => void handleStep('remember')}
-                  >
-                    <span className="rating-title">
-                      {isFinalPass ? (drillMode ? '本词过关' : '彻底记住了') : '记住了'}
-                    </span>
-                    <span className="rating-sub">
-                      {isFinalPass
-                        ? drillMode
-                          ? '移出易错练习队列'
-                          : '完成学习 · 明日进入复习'
-                        : `隔 ${nextGap} 词后第 ${currentItem.stage + 2} 遍巩固`}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      className="rating-btn rating-learn-main"
+                      disabled={busy}
+                      onClick={() => void handleStep('remember')}
+                    >
+                      <span className="rating-title">
+                        {isFinalPass ? (drillMode ? '本词过关' : '彻底记住了') : '记住了'}
+                      </span>
+                      <span className="rating-sub">
+                        {isFinalPass
+                          ? drillMode
+                            ? '移出易错练习队列'
+                            : '完成学习 · 明日进入复习'
+                          : `隔 ${nextGap} 词后第 ${currentItem.stage + 2} 遍巩固`}
+                      </span>
+                    </button>
+                  </div>
+
+                  {!drillMode && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle"
+                      disabled={busy}
+                      onClick={() => void handleStep('known_already')}
+                      style={{ alignSelf: 'center' }}
+                    >
+                      已熟知，直接标为掌握
+                    </button>
+                  )}
                 </div>
-
-                {!drillMode && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-subtle"
-                    disabled={busy}
-                    onClick={() => void handleStep('known_already')}
-                    style={{ alignSelf: 'center' }}
-                  >
-                    已熟知，直接标为掌握
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
 
           <div className="kbd-hint">
             快捷键：空格 显示详情 · 1 没记住 · 2 / Enter 记住了 · 3 已熟知 · R 发音 · Z 撤销
@@ -689,7 +727,7 @@ export function LearnView({
           <SessionSummaryCard
             title={drillMode ? '易错词强化小结' : '本轮新词学习小结'}
             doneCount={sessionDone}
-            elapsedMs={Date.now() - startedAt}
+            elapsedMs={elapsedMs}
             missedWords={missedWords}
             speechLang={settings.speechLang}
             speechRate={settings.speechRate}

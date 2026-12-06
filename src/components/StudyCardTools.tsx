@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -147,18 +147,25 @@ export function SpellingPrompt({
   speechLang,
   speechRate,
   onChecked,
+  onSkip,
 }: {
   card: WordCard;
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
   onChecked: (result: SpellingCheckResult) => void;
+  onSkip: () => void;
 }) {
   const [typed, setTyped] = useState('');
   const [showHint, setShowHint] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setTyped('');
     setShowHint(false);
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    }, 50);
+    return () => window.clearTimeout(timer);
   }, [card.id]);
 
   const firstText = card.pronunciations[0]?.speakText || card.word;
@@ -208,6 +215,7 @@ export function SpellingPrompt({
 
       <div className="spell-input-row">
         <input
+          ref={inputRef}
           className="input spell-input"
           autoCapitalize="none"
           autoCorrect="off"
@@ -226,6 +234,11 @@ export function SpellingPrompt({
         />
         <button type="button" className="btn btn-learn" onClick={submit}>
           核对
+        </button>
+      </div>
+      <div style={{ display: 'flex', justifyContent: 'center' }}>
+        <button type="button" className="btn btn-sm btn-subtle" onClick={onSkip}>
+          不会 · 直接看答案
         </button>
       </div>
     </div>

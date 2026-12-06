@@ -3,15 +3,27 @@ import { registerSW } from 'virtual:pwa-register';
 export type PwaOfflineStatus = 'checking' | 'ready' | 'unsupported';
 
 type StatusListener = (status: PwaOfflineStatus) => void;
+type UpdateListener = (needRefresh: boolean) => void;
 
 let currentStatus: PwaOfflineStatus = 'checking';
+let needRefresh = false;
 const listeners = new Set<StatusListener>();
+const updateListeners = new Set<UpdateListener>();
 let initialized = false;
+let updateSwFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
 
 function setStatus(next: PwaOfflineStatus) {
   if (currentStatus === next) return;
   currentStatus = next;
   for (const fn of listeners) {
+    fn(next);
+  }
+}
+
+function setNeedRefresh(next: boolean) {
+  if (needRefresh === next) return;
+  needRefresh = next;
+  for (const fn of updateListeners) {
     fn(next);
   }
 }
@@ -35,8 +47,11 @@ export function initPwaRegistration(): void {
     setStatus('ready');
   }
 
-  registerSW({
+  updateSwFn = registerSW({
     immediate: true,
+    onNeedRefresh() {
+      setNeedRefresh(true);
+    },
     onOfflineReady() {
       setStatus('ready');
     },
@@ -57,4 +72,18 @@ export function subscribePwaStatus(listener: StatusListener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export function subscribePwaUpdate(listener: UpdateListener): () => void {
+  updateListeners.add(listener);
+  listener(needRefresh);
+  return () => {
+    updateListeners.delete(listener);
+  };
+}
+
+export function applyPwaUpdate(): void {
+  if (updateSwFn) {
+    void updateSwFn(true);
+  }
 }

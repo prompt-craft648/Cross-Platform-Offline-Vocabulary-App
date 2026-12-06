@@ -86,6 +86,7 @@ export interface DailyLog {
 export interface AppSettings {
   activeBookId: string | null;
   dailyNewLimit: number;
+  dailyReviewLimit: number;
   intervalMultiplier: number;
   masteryThresholdDays: number;
   learnRepeats: number;
@@ -110,6 +111,7 @@ export interface BackupPayload {
 export const DEFAULT_SETTINGS: AppSettings = {
   activeBookId: null,
   dailyNewLimit: 20,
+  dailyReviewLimit: 100,
   intervalMultiplier: 1.5,
   masteryThresholdDays: 18,
   learnRepeats: 3,

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { validateBackupPayload } from '../db/storage';
 import {
+  DEFAULT_SETTINGS,
   normalizeWordCard,
   type DailyLog,
   type LearnSessionItem,
@@ -231,7 +233,40 @@ describe('SRS x1.5 engine', () => {
     expect(isHardWord(normal)).toBe(false);
 
     expect(isHardWord(makeWord({ starred: true }))).toBe(true);
-    expect(isHardWord(makeWord({ lapses: 2 }))).toBe(true);
+    expect(isHardWord(makeWord({ starred: true, status: 'mastered' }))).toBe(true);
+    expect(isHardWord(makeWord({ lapses: 2, status: 'review' }))).toBe(true);
+    expect(isHardWord(makeWord({ lapses: 3, status: 'mastered' }))).toBe(false);
+
+    expect(
+      validateBackupPayload({
+        version: 1,
+        exportedAt: 1000,
+        settings: DEFAULT_SETTINGS,
+        books: [{ id: 'b-1', name: 'Test', description: '', createdAt: 1, updatedAt: 1 }],
+        words: [normal],
+        dailyLogs: [{ date: '2026-11-29', newLearned: 1, reviewed: 0, forgot: 0, fuzzy: 0, known: 0 }],
+      })
+    ).toBe(true);
+    expect(
+      validateBackupPayload({
+        version: 1,
+        exportedAt: 1000,
+        settings: DEFAULT_SETTINGS,
+        books: [{ id: 'b-1', name: 'Test' }],
+        words: [{ id: 'w-1', bookId: 'b-1', word: 'a' }],
+        dailyLogs: [],
+      })
+    ).toBe(false);
+    expect(
+      validateBackupPayload({
+        version: 1,
+        exportedAt: 1000,
+        settings: DEFAULT_SETTINGS,
+        books: [],
+        words: [],
+        dailyLogs: [{ date: 'invalid-date' }],
+      })
+    ).toBe(false);
 
     const logs: DailyLog[] = [
       { date: '2026-11-28', newLearned: 5, reviewed: 10, forgot: 2, fuzzy: 1, known: 7 },
