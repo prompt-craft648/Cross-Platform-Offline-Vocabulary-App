@@ -356,6 +356,11 @@ export function BooksView({
               };
               const isActive = book.id === settings.activeBookId;
               const isInspecting = selectedBook?.id === book.id;
+              const masteredPct =
+                stats.total > 0 ? Math.round((stats.mastered / stats.total) * 100) : 0;
+              const learningCount = Math.max(0, stats.total - stats.unseen - stats.mastered);
+              const learningPct =
+                stats.total > 0 ? Math.round((learningCount / stats.total) * 100) : 0;
 
               return (
                 <article
@@ -382,6 +387,15 @@ export function BooksView({
                     </span>
                     <span>·</span>
                     <span style={{ color: 'var(--ok)' }}>已掌握 {stats.mastered}</span>
+                  </div>
+
+                  <div className="book-progress-bar" aria-label={`词书掌握进度 ${masteredPct}%`}>
+                    {masteredPct > 0 && (
+                      <div className="book-progress-seg mastered" style={{ width: `${masteredPct}%` }} />
+                    )}
+                    {learningPct > 0 && (
+                      <div className="book-progress-seg learning" style={{ width: `${learningPct}%` }} />
+                    )}
                   </div>
 
                   <div className="row-wrap" style={{ marginTop: 4 }}>
@@ -789,12 +803,14 @@ export function BooksView({
                                     onSave={() => void handleSaveEditWord(w)}
                                   />
                                 ) : (
-                                  <WordDetails
-                                    card={w}
-                                    speechLang={settings.speechLang}
-                                    speechRate={settings.speechRate}
-                                    showChineseFirst={settings.showChineseFirst}
-                                  />
+                                  <div className="reveal-box" style={{ borderTop: 'none', paddingTop: 0 }}>
+                                    <WordDetails
+                                      card={w}
+                                      speechLang={settings.speechLang}
+                                      speechRate={settings.speechRate}
+                                      showChineseFirst={settings.showChineseFirst}
+                                    />
+                                  </div>
                                 )}
                               </td>
                             </tr>
@@ -933,12 +949,14 @@ export function BooksView({
                               onSave={() => void handleSaveEditWord(w)}
                             />
                           ) : (
-                            <WordDetails
-                              card={w}
-                              speechLang={settings.speechLang}
-                              speechRate={settings.speechRate}
-                              showChineseFirst={settings.showChineseFirst}
-                            />
+                            <div className="reveal-box" style={{ borderTop: 'none', paddingTop: 0 }}>
+                              <WordDetails
+                                card={w}
+                                speechLang={settings.speechLang}
+                                speechRate={settings.speechRate}
+                                showChineseFirst={settings.showChineseFirst}
+                              />
+                            </div>
                           )}
                         </div>
                       )}

@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { StudyMode, WordCard } from '../types/models';
+import { triggerHaptic } from '../utils/haptics';
 import { speakWord } from '../utils/speech';
 
 const STUDY_MODE_OPTIONS: Array<{ value: StudyMode; label: string }> = [
@@ -59,6 +60,7 @@ export function CardMetaBar({
 
   const toggleStar = async () => {
     if (saving) return;
+    triggerHaptic('light');
     setSaving(true);
     try {
       await onUpdateWord({ ...card, starred: !card.starred });
@@ -83,7 +85,7 @@ export function CardMetaBar({
       <div className="card-meta-bar">
         <button
           type="button"
-          className={`meta-chip-btn ${card.starred ? 'starred' : ''}`}
+          className={`meta-chip-btn ${card.starred ? 'starred star-pop' : ''}`}
           disabled={saving}
           onClick={() => void toggleStar()}
           title={card.starred ? '取消星标难词' : '标为星标难词'}

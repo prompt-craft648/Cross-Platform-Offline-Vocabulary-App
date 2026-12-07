@@ -6,6 +6,7 @@ import {
   RotateCw,
   Settings,
 } from 'lucide-react';
+import { triggerHaptic } from '../utils/haptics';
 
 export type TabId = 'home' | 'learn' | 'review' | 'books' | 'settings';
 
@@ -92,7 +93,11 @@ export function Layout({
       </aside>
 
       <main className="main-area">
-        <div className="main-container">{children}</div>
+        <div className="main-container">
+          <div key={activeTab} className="view-transition">
+            {children}
+          </div>
+        </div>
       </main>
 
       <nav className="bottom-nav" aria-label="主导航">
@@ -103,12 +108,17 @@ export function Layout({
             <button
               key={item.id}
               type="button"
-              onClick={() => onChangeTab(item.id)}
+              onClick={() => {
+                if (activeTab !== item.id) triggerHaptic('light');
+                onChangeTab(item.id);
+              }}
               className={`nav-btn ${isActive ? 'active' : ''} ${
                 item.isReview ? 'review-tab' : ''
               }`}
             >
-              <Icon size={20} />
+              <span className="nav-icon-pill">
+                <Icon size={20} strokeWidth={isActive ? 2.3 : 1.9} />
+              </span>
               <span>{item.label}</span>
               {typeof item.badge === 'number' && item.badge > 0 && (
                 <span className={`nav-badge ${item.isReview ? 'review' : ''}`}>

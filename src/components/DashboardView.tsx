@@ -1,4 +1,5 @@
 import {
+  Award,
   BookOpen,
   Calendar,
   Download,
@@ -22,6 +23,16 @@ import {
 } from '../core/srs';
 import type { AppSettings, DailyLog, WordBook, WordCard } from '../types/models';
 import type { TabId } from './Layout';
+import { ProgressRing } from './ProgressRing';
+
+function getGreeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 6) return '夜深了';
+  if (hour < 11) return '早安';
+  if (hour < 14) return '中午好';
+  if (hour < 18) return '下午好';
+  return '晚上好';
+}
 
 interface DashboardViewProps {
   books: WordBook[];
@@ -79,6 +90,15 @@ export function DashboardView({
       ? Math.min(100, Math.round((todayLog.newLearned / settings.dailyNewLimit) * 100))
       : 0;
 
+  const reviewTarget =
+    settings.dailyReviewLimit > 0
+      ? Math.min(settings.dailyReviewLimit, todayLog.reviewed + totalDue)
+      : todayLog.reviewed + totalDue;
+  const reviewProgressPct =
+    reviewTarget > 0
+      ? Math.min(100, Math.round((todayLog.reviewed / reviewTarget) * 100))
+      : 100;
+
   const streak = computeStreak(dailyLogs, todayKey);
   const forecast = computeReviewForecast(words, todayKey, 7);
   const maxForecast = Math.max(1, ...forecast.map((d) => d.count));
@@ -97,7 +117,7 @@ export function DashboardView({
     <div className="stack-lg">
       <header className="page-header">
         <div>
-          <h1 className="page-title">今日学习台</h1>
+          <h1 className="page-title">{getGreeting()}，今日学习台</h1>
           <p className="page-subtitle">
             本地离线运行 · 间隔倍率 ×{settings.intervalMultiplier}
           </p>
@@ -175,7 +195,7 @@ export function DashboardView({
                   </span>
                 </div>
 
-                <div className="row-between" style={{ alignItems: 'baseline', marginTop: 6 }}>
+                <div className="row-between" style={{ alignItems: 'center', marginTop: 6 }}>
                   <div>
                     <div className="module-big-num" style={{ color: 'var(--learn)' }}>
                       {newQuotaRemain}
@@ -183,14 +203,19 @@ export function DashboardView({
                     <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
                       今日待学新词
                     </div>
-                  </div>
-                  <div style={{ textAlign: 'right', fontSize: 13, color: 'var(--muted)' }}>
-                    <div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>
                       今日已学 <strong style={{ color: 'var(--text)' }}>{todayLog.newLearned}</strong> /{' '}
                       {settings.dailyNewLimit}
                     </div>
-                    <div>学完明日自动进入复习</div>
                   </div>
+                  <ProgressRing
+                    size={68}
+                    strokeWidth={6}
+                    percent={newProgressPct}
+                    color="var(--learn)"
+                    label={`${newProgressPct}%`}
+                    sublabel="今日目标"
+                  />
                 </div>
 
                 <div className="progress-track" aria-label="今日新词进度">
@@ -224,7 +249,7 @@ export function DashboardView({
                   </span>
                 </div>
 
-                <div className="row-between" style={{ alignItems: 'baseline', marginTop: 6 }}>
+                <div className="row-between" style={{ alignItems: 'center', marginTop: 6 }}>
                   <div>
                     <div className="module-big-num" style={{ color: 'var(--review)' }}>
                       {totalDue}
@@ -232,14 +257,19 @@ export function DashboardView({
                     <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
                       今日到期需复习
                     </div>
-                  </div>
-                  <div style={{ textAlign: 'right', fontSize: 13, color: 'var(--muted)' }}>
-                    <div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>
                       今日已复习 <strong style={{ color: 'var(--text)' }}>{todayLog.reviewed}</strong>
                       {settings.dailyReviewLimit > 0 ? ` / ${settings.dailyReviewLimit}` : ''} 次
                     </div>
-                    <div>认识后间隔 ×{settings.intervalMultiplier}</div>
                   </div>
+                  <ProgressRing
+                    size={68}
+                    strokeWidth={6}
+                    percent={reviewProgressPct}
+                    color="var(--review)"
+                    label={`${reviewProgressPct}%`}
+                    sublabel="复习进度"
+                  />
                 </div>
 
                 <div style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -262,24 +292,41 @@ export function DashboardView({
           {/* Summary tiles */}
           <section className="stats-grid">
             <div className="stat-tile">
-              <div className="stat-label">连续打卡</div>
-              <div className="stat-value" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Flame size={20} color="#ea580c" />
-                {streak} 天
+              <div className="stat-tile-head">
+                <span className="stat-label">连续打卡</span>
+                <span className="stat-icon-badge warn">
+                  <Flame size={14} />
+                </span>
               </div>
+              <div className="stat-value">{streak} 天</div>
             </div>
             <div className="stat-tile">
-              <div className="stat-label">当前词书总词数</div>
+              <div className="stat-tile-head">
+                <span className="stat-label">当前词书总词数</span>
+                <span className="stat-icon-badge learn">
+                  <BookOpen size={14} />
+                </span>
+              </div>
               <div className="stat-value">{activeBookWords.length}</div>
             </div>
             <div className="stat-tile">
-              <div className="stat-label">复习记忆中</div>
+              <div className="stat-tile-head">
+                <span className="stat-label">复习记忆中</span>
+                <span className="stat-icon-badge review">
+                  <RotateCw size={14} />
+                </span>
+              </div>
               <div className="stat-value" style={{ color: 'var(--review)' }}>
                 {learningInBook}
               </div>
             </div>
             <div className="stat-tile">
-              <div className="stat-label">已掌握 (≥{settings.masteryThresholdDays}天)</div>
+              <div className="stat-tile-head">
+                <span className="stat-label">已掌握 (≥{settings.masteryThresholdDays}天)</span>
+                <span className="stat-icon-badge ok">
+                  <Award size={14} />
+                </span>
+              </div>
               <div className="stat-value" style={{ color: 'var(--ok)' }}>
                 {masteredInBook}
               </div>

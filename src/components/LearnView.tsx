@@ -26,7 +26,10 @@ import {
   loadLearnSession,
   saveLearnSession,
 } from '../utils/sessionStore';
+import { triggerHaptic } from '../utils/haptics';
 import { speakWord } from '../utils/speech';
+import { useSwipeCard } from '../utils/useSwipeCard';
+import { CelebrationBurst } from './CelebrationBurst';
 import {
   CardMetaBar,
   SessionSummaryCard,
@@ -98,6 +101,8 @@ export function LearnView({
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [busy, setBusy] = useState(false);
+  const [exitAnim, setExitAnim] = useState<'good' | 'again' | null>(null);
+  const exitingRef = useRef(false);
   const hydratedKeyRef = useRef<string>('');
 
   const wordMap = useMemo(
@@ -392,6 +397,27 @@ export function LearnView({
     }
   }, [activeQueue.length, busy, drillMode, onUndoCard, undoStack]);
 
+  const triggerStepWithAnim = useCallback(
+    (outcome: 'remember' | 'again' | 'known_already') => {
+      if (!currentCard || !currentItem || busy || exitingRef.current) return;
+      exitingRef.current = true;
+      triggerHaptic(outcome === 'again' ? 'warning' : 'success');
+      setExitAnim(outcome === 'again' ? 'again' : 'good');
+      window.setTimeout(() => {
+        setExitAnim(null);
+        exitingRef.current = false;
+        void handleStep(outcome);
+      }, 150);
+    },
+    [busy, currentCard, currentItem, handleStep]
+  );
+
+  const swipe = useSwipeCard({
+    enabled: Boolean(currentCard && revealed && !busy && !exitAnim),
+    onSwipeRight: () => triggerStepWithAnim('remember'),
+    onSwipeLeft: () => triggerStepWithAnim('again'),
+  });
+
   // Desktop keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -426,13 +452,13 @@ export function LearnView({
 
       if (e.key === '1') {
         e.preventDefault();
-        void handleStep('again');
+        triggerStepWithAnim('again');
       } else if (e.key === '2' || e.key === 'Enter') {
         e.preventDefault();
-        void handleStep('remember');
+        triggerStepWithAnim('remember');
       } else if (e.key === '3' && !drillMode) {
         e.preventDefault();
-        void handleStep('known_already');
+        triggerStepWithAnim('known_already');
       }
     };
 
@@ -441,13 +467,13 @@ export function LearnView({
   }, [
     currentCard,
     drillMode,
-    handleStep,
     handleUndo,
     modalOpen,
     revealed,
     settings.speechLang,
     settings.speechRate,
     settings.studyMode,
+    triggerStepWithAnim,
     undoStack.length,
   ]);
 
@@ -516,15 +542,47 @@ export function LearnView({
             </div>
           </div>
 
-          <article
-            className={`flashcard ${!revealed && studyMode !== 'spell' ? 'tap-reveal' : ''}`}
-            onClick={() => {
-              if (!revealed && studyMode !== 'spell') {
-                bumpElapsed();
-                setRevealed(true);
+          <div className={`flashcard-deck ${activeQueue.length > 1 ? 'has-stack' : ''}`}>
+            <article
+              key={`${currentCard.id}-${currentItem.stage}`}
+              {...swipe.bind}
+              className={`flashcard card-enter ${
+                !revealed && studyMode !== 'spell' ? 'tap-reveal' : ''
+              } ${exitAnim ? `card-exit-${exitAnim}` : ''}`}
+              style={
+                swipe.dragX !== 0
+                  ? {
+                      transform: `translate3d(${swipe.dragX}px, 0, 0) rotate(${
+                        swipe.dragX * 0.03
+                      }deg)`,
+                      transition: swipe.isDragging ? 'none' : undefined,
+                    }
+                  : undefined
               }
-            }}
-          >
+              onClick={() => {
+                if (!revealed && studyMode !== 'spell' && !swipe.isDragging) {
+                  triggerHaptic('light');
+                  bumpElapsed();
+                  setRevealed(true);
+                }
+              }}
+            >
+              {swipe.swipeDirection === 'right' && (
+                <div
+                  className="swipe-stamp right"
+                  style={{ opacity: Math.min(1, swipe.swipeProgress * 1.15) }}
+                >
+                  记住了
+                </div>
+              )}
+              {swipe.swipeDirection === 'left' && (
+                <div
+                  className="swipe-stamp left"
+                  style={{ opacity: Math.min(1, swipe.swipeProgress * 1.15) }}
+                >
+                  重来
+                </div>
+              )}
             <div className="row-between">
               <div className="stage-indicator">
                 {drillMode ? (
@@ -632,7 +690,8 @@ export function LearnView({
             {!revealed && studyMode !== 'spell' && (
               <div className="tap-hint">轻触卡片空白处或下方按钮查看详情</div>
             )}
-          </article>
+            </article>
+          </div>
 
           {/* Sticky Mobile / Inline Desktop Action Bar */}
           {(revealed || studyMode !== 'spell') && (
@@ -643,6 +702,7 @@ export function LearnView({
                   className="btn btn-learn"
                   style={{ width: '100%', minHeight: 48 }}
                   onClick={() => {
+                    triggerHaptic('light');
                     bumpElapsed();
                     setRevealed(true);
                   }}
@@ -656,8 +716,8 @@ export function LearnView({
                     <button
                       type="button"
                       className="rating-btn rating-learn-again"
-                      disabled={busy}
-                      onClick={() => void handleStep('again')}
+                      disabled={busy || Boolean(exitAnim)}
+                      onClick={() => triggerStepWithAnim('again')}
                     >
                       <span
                         className="rating-title"
@@ -672,8 +732,8 @@ export function LearnView({
                     <button
                       type="button"
                       className="rating-btn rating-learn-main"
-                      disabled={busy}
-                      onClick={() => void handleStep('remember')}
+                      disabled={busy || Boolean(exitAnim)}
+                      onClick={() => triggerStepWithAnim('remember')}
                     >
                       <span className="rating-title">
                         {isFinalPass ? (drillMode ? '本词过关' : '彻底记住了') : '记住了'}
@@ -692,8 +752,8 @@ export function LearnView({
                     <button
                       type="button"
                       className="btn btn-sm btn-subtle"
-                      disabled={busy}
-                      onClick={() => void handleStep('known_already')}
+                      disabled={busy || Boolean(exitAnim)}
+                      onClick={() => triggerStepWithAnim('known_already')}
                       style={{ alignSelf: 'center' }}
                     >
                       已熟知，直接标为掌握
@@ -709,7 +769,8 @@ export function LearnView({
           </div>
         </>
       ) : (
-        <div className="card empty-state">
+        <div className="card empty-state" style={{ position: 'relative', overflow: 'hidden' }}>
+          {sessionDone > 0 && <CelebrationBurst />}
           <CheckCircle2 size={46} color="var(--ok)" />
           <div style={{ fontSize: 20, fontWeight: 800 }}>
             {drillMode

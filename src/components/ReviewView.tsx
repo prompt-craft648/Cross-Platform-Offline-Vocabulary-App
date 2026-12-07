@@ -27,7 +27,10 @@ import {
   loadReviewSession,
   saveReviewSession,
 } from '../utils/sessionStore';
+import { triggerHaptic } from '../utils/haptics';
 import { speakWord } from '../utils/speech';
+import { useSwipeCard } from '../utils/useSwipeCard';
+import { CelebrationBurst } from './CelebrationBurst';
 import {
   CardMetaBar,
   SessionSummaryCard,
@@ -98,6 +101,8 @@ export function ReviewView({
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
   const [undoStack, setUndoStack] = useState<ReviewUndoEntry[]>([]);
   const [busy, setBusy] = useState(false);
+  const [exitAnim, setExitAnim] = useState<'good' | 'again' | 'fuzzy' | null>(null);
+  const exitingRef = useRef(false);
   const hydratedKeyRef = useRef<string>('');
 
   useEffect(() => {
@@ -423,6 +428,27 @@ export function ReviewView({
     }
   }, [busy, onUndoCard, undoStack]);
 
+  const triggerRatingWithAnim = useCallback(
+    (rating: ReviewRating) => {
+      if (!currentCard || busy || exitingRef.current) return;
+      exitingRef.current = true;
+      triggerHaptic(rating === 'known' ? 'success' : 'warning');
+      setExitAnim(rating === 'known' ? 'good' : rating === 'forgot' ? 'again' : 'fuzzy');
+      window.setTimeout(() => {
+        setExitAnim(null);
+        exitingRef.current = false;
+        void handleRating(rating);
+      }, 150);
+    },
+    [busy, currentCard, handleRating]
+  );
+
+  const swipe = useSwipeCard({
+    enabled: Boolean(currentCard && revealed && !busy && !exitAnim),
+    onSwipeRight: () => triggerRatingWithAnim('known'),
+    onSwipeLeft: () => triggerRatingWithAnim('forgot'),
+  });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (modalOpen) return;
@@ -456,13 +482,13 @@ export function ReviewView({
 
       if (e.key === '1') {
         e.preventDefault();
-        void handleRating('forgot');
+        triggerRatingWithAnim('forgot');
       } else if (e.key === '2') {
         e.preventDefault();
-        void handleRating('fuzzy');
+        triggerRatingWithAnim('fuzzy');
       } else if (e.key === '3' || e.key === 'Enter') {
         e.preventDefault();
-        void handleRating('known');
+        triggerRatingWithAnim('known');
       }
     };
 
@@ -470,13 +496,13 @@ export function ReviewView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     currentCard,
-    handleRating,
     handleUndo,
     modalOpen,
     revealed,
     settings.speechLang,
     settings.speechRate,
     settings.studyMode,
+    triggerRatingWithAnim,
     undoStack.length,
   ]);
 
@@ -560,15 +586,47 @@ export function ReviewView({
             </div>
           </div>
 
-          <article
-            className={`flashcard ${!revealed && studyMode !== 'spell' ? 'tap-reveal' : ''}`}
-            onClick={() => {
-              if (!revealed && studyMode !== 'spell') {
-                bumpElapsed();
-                setRevealed(true);
+          <div className={`flashcard-deck ${activeQueue.length > 1 ? 'has-stack' : ''}`}>
+            <article
+              key={`${currentCard.id}-${isRetryPass ? 'retry' : 'first'}`}
+              {...swipe.bind}
+              className={`flashcard card-enter ${
+                !revealed && studyMode !== 'spell' ? 'tap-reveal' : ''
+              } ${exitAnim ? `card-exit-${exitAnim}` : ''}`}
+              style={
+                swipe.dragX !== 0
+                  ? {
+                      transform: `translate3d(${swipe.dragX}px, 0, 0) rotate(${
+                        swipe.dragX * 0.03
+                      }deg)`,
+                      transition: swipe.isDragging ? 'none' : undefined,
+                    }
+                  : undefined
               }
-            }}
-          >
+              onClick={() => {
+                if (!revealed && studyMode !== 'spell' && !swipe.isDragging) {
+                  triggerHaptic('light');
+                  bumpElapsed();
+                  setRevealed(true);
+                }
+              }}
+            >
+              {swipe.swipeDirection === 'right' && (
+                <div
+                  className="swipe-stamp right"
+                  style={{ opacity: Math.min(1, swipe.swipeProgress * 1.15) }}
+                >
+                  认识
+                </div>
+              )}
+              {swipe.swipeDirection === 'left' && (
+                <div
+                  className="swipe-stamp left"
+                  style={{ opacity: Math.min(1, swipe.swipeProgress * 1.15) }}
+                >
+                  忘记
+                </div>
+              )}
             <div className="row-between">
               {isRetryPass ? (
                 <span className="pill pill-warn">本轮重背巩固</span>
@@ -659,7 +717,8 @@ export function ReviewView({
             {!revealed && studyMode !== 'spell' && (
               <div className="tap-hint">轻触卡片空白处或下方按钮显示答案</div>
             )}
-          </article>
+            </article>
+          </div>
 
           {(revealed || studyMode !== 'spell') && (
             <div className="study-sticky-bar">
@@ -669,6 +728,7 @@ export function ReviewView({
                   className="btn btn-review"
                   style={{ width: '100%', minHeight: 48 }}
                   onClick={() => {
+                    triggerHaptic('light');
                     bumpElapsed();
                     setRevealed(true);
                   }}
@@ -681,8 +741,8 @@ export function ReviewView({
                   <button
                     type="button"
                     className="rating-btn rating-forgot"
-                    disabled={busy}
-                    onClick={() => void handleRating('forgot')}
+                    disabled={busy || Boolean(exitAnim)}
+                    onClick={() => triggerRatingWithAnim('forgot')}
                   >
                     <span className="rating-title">忘记</span>
                     <span className="rating-sub">
@@ -693,8 +753,8 @@ export function ReviewView({
                   <button
                     type="button"
                     className="rating-btn rating-fuzzy"
-                    disabled={busy}
-                    onClick={() => void handleRating('fuzzy')}
+                    disabled={busy || Boolean(exitAnim)}
+                    onClick={() => triggerRatingWithAnim('fuzzy')}
                   >
                     <span className="rating-title">模糊</span>
                     <span className="rating-sub">
@@ -707,8 +767,8 @@ export function ReviewView({
                   <button
                     type="button"
                     className="rating-btn rating-known"
-                    disabled={busy}
-                    onClick={() => void handleRating('known')}
+                    disabled={busy || Boolean(exitAnim)}
+                    onClick={() => triggerRatingWithAnim('known')}
                   >
                     <span className="rating-title">认识</span>
                     <span className="rating-sub">
@@ -730,7 +790,8 @@ export function ReviewView({
           </div>
         </>
       ) : (
-        <div className="card empty-state">
+        <div className="card empty-state" style={{ position: 'relative', overflow: 'hidden' }}>
+          {sessionDone > 0 && <CelebrationBurst />}
           <CheckCircle2 size={46} color="var(--review)" />
           <div style={{ fontSize: 20, fontWeight: 800 }}>
             {scope === 'hard'
