@@ -1,22 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AudioPlayerModal } from './components/AudioPlayerModal';
 import { BooksView } from './components/BooksView';
 import { DashboardView } from './components/DashboardView';
 import { ImportModal, type ImportSubmitPayload } from './components/ImportModal';
 import { Layout, type TabId } from './components/Layout';
 import { LearnView } from './components/LearnView';
+import { QuickSearchModal } from './components/QuickSearchModal';
 import { ReviewView } from './components/ReviewView';
 import { SettingsView } from './components/SettingsView';
-import type { ParsedWordEntry } from './core/parser';
-import { isDueForReview } from './core/srs';
+import { WordEditModal } from './components/WordEditModal';
+import { exportWordsToCsv, type ParsedWordEntry } from './core/parser';
+import { isDueForReview, isHardWord } from './core/srs';
+import type { BuiltInBookPack } from './data/builtInBooks';
 import {
   deleteBook,
   deleteWord,
+  deleteWordsBulk,
   exportAllData,
   importAllData,
   incrementDailyLog,
   initDatabase,
+  moveWordsToBook,
   requestPersistentStorage,
   resetBookProgress,
+  resetWordsProgressBulk,
   saveBook,
   saveSettings,
   saveWord,
@@ -27,6 +34,7 @@ import {
   DEFAULT_SETTINGS,
   normalizeWordCard,
   type AppSettings,
+  type BackupPayload,
   type DailyLog,
   type StudyMode,
   type WordBook,
@@ -35,10 +43,12 @@ import {
 import { getLocalDateKey } from './utils/date';
 import {
   applyPwaUpdate,
+  subscribeInstallPrompt,
   subscribePwaStatus,
   subscribePwaUpdate,
   type PwaOfflineStatus,
 } from './utils/pwaStatus';
+import { clearAllSessions, clearBookSessions } from './utils/sessionStore';
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -47,6 +57,23 @@ function createId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function downloadBlob(filename: string, content: string, mime: string, bom: boolean = false) {
+  const blob = new Blob([bom ? '\uFEFF' + content : content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+const THEME_META_COLORS: Record<'light' | 'dark' | 'sepia' | 'forest', string> = {
+  light: '#f5f4ef',
+  dark: '#0e1013',
+  sepia: '#f3ebd8',
+  forest: '#0d1513',
+};
+
 export function App() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>('home');
@@ -54,11 +81,24 @@ export function App() {
     undefined
   );
   const [showImport, setShowImport] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [showAudio, setShowAudio] = useState(false);
+  const [customAudioList, setCustomAudioList] = useState<{
+    title: string;
+    words: WordCard[];
+  } | null>(null);
+  const [editingWord, setEditingWord] = useState<WordCard | null>(null);
+
   const [toast, setToast] = useState('');
   const [pwaStatus, setPwaStatus] = useState<PwaOfflineStatus>('checking');
   const [pwaNeedRefresh, setPwaNeedRefresh] = useState(false);
+  const [canInstallPwa, setCanInstallPwa] = useState(false);
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  settingsRef.current = settings;
+
   const [books, setBooks] = useState<WordBook[]>([]);
   const [words, setWords] = useState<WordCard[]>([]);
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
@@ -83,6 +123,19 @@ export function App() {
     };
   }, []);
 
+  // Global Ctrl+K / Cmd+K quick dictionary search
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchInitialQuery('');
+        setShowSearch((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
   }, []);
@@ -99,9 +152,13 @@ export function App() {
     const unsubUpdate = subscribePwaUpdate((need) => {
       setPwaNeedRefresh(need);
     });
+    const unsubInstall = subscribeInstallPrompt((can) => {
+      setCanInstallPwa(can);
+    });
     return () => {
       unsubStatus();
       unsubUpdate();
+      unsubInstall();
     };
   }, [notify]);
 
@@ -113,6 +170,7 @@ export function App() {
 
   const reloadAll = useCallback(async () => {
     const data = await initDatabase();
+    settingsRef.current = data.settings;
     setSettings(data.settings);
     setBooks(data.books);
     setWords(data.words);
@@ -124,38 +182,33 @@ export function App() {
     void requestPersistentStorage(true);
   }, [reloadAll]);
 
-  // Apply light/dark/system theme and sync theme-color meta
+  // Apply multi-theme palette + fontScale + theme-color meta
   useEffect(() => {
     const root = document.documentElement;
-    const syncMetaColor = (isDark: boolean) => {
+    root.setAttribute('data-font-scale', settings.fontScale || 'normal');
+
+    const applyPalette = (palette: 'light' | 'dark' | 'sepia' | 'forest') => {
+      if (palette === 'light') {
+        root.removeAttribute('data-theme');
+      } else {
+        root.setAttribute('data-theme', palette);
+      }
       const meta = document.getElementById('theme-color-meta') as HTMLMetaElement | null;
       if (meta) {
-        meta.content = isDark ? '#141413' : '#F7F7F4';
+        meta.content = THEME_META_COLORS[palette];
       }
     };
 
-    if (settings.theme === 'dark') {
-      root.setAttribute('data-theme', 'dark');
-      syncMetaColor(true);
-    } else if (settings.theme === 'light') {
-      root.removeAttribute('data-theme');
-      syncMetaColor(false);
-    } else {
+    if (settings.theme === 'system') {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
-      const applySystem = () => {
-        if (media.matches) {
-          root.setAttribute('data-theme', 'dark');
-          syncMetaColor(true);
-        } else {
-          root.removeAttribute('data-theme');
-          syncMetaColor(false);
-        }
-      };
+      const applySystem = () => applyPalette(media.matches ? 'dark' : 'light');
       applySystem();
       media.addEventListener('change', applySystem);
       return () => media.removeEventListener('change', applySystem);
     }
-  }, [settings.theme]);
+
+    applyPalette(settings.theme);
+  }, [settings.fontScale, settings.theme]);
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null,
@@ -176,6 +229,7 @@ export function App() {
         forgot: 0,
         fuzzy: 0,
         known: 0,
+        studySeconds: 0,
       },
     [dailyLogs, todayKey]
   );
@@ -195,7 +249,8 @@ export function App() {
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
-      const next = { ...settings, ...patch };
+      const next = { ...settingsRef.current, ...patch };
+      settingsRef.current = next;
       setSettings(next);
       try {
         await saveSettings(next);
@@ -203,7 +258,7 @@ export function App() {
         notify('本地设置保存失败，请检查设备存储空间');
       }
     },
-    [notify, settings]
+    [notify]
   );
 
   const handleSelectBook = useCallback(
@@ -263,10 +318,59 @@ export function App() {
     [handleUpdateSettings, notify]
   );
 
+  const handleInstallBuiltInPack = useCallback(
+    async (pack: BuiltInBookPack) => {
+      const now = Date.now();
+      const bookId = createId('book');
+      const book: WordBook = {
+        id: bookId,
+        name: pack.name,
+        description: pack.description,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const cards: WordCard[] = pack.items.map((item, idx) =>
+        normalizeWordCard({
+          id: createId('word'),
+          bookId,
+          word: item.word,
+          pronunciations: item.pronunciations,
+          meaning: item.meaning,
+          englishMeaning: item.englishMeaning,
+          examples: item.examples,
+          wordForms: item.wordForms,
+          collocations: item.collocations,
+          derivatives: item.derivatives,
+          synonyms: item.synonyms,
+          status: 'new',
+          intervalDays: 0,
+          reps: 0,
+          lapses: 0,
+          nextReviewDate: null,
+          learnedDate: null,
+          lastReviewedAt: null,
+          createdAt: now + idx,
+        })
+      );
+      try {
+        await saveBook(book);
+        await saveWordsBulk(cards);
+        setBooks((prev) => [...prev, book]);
+        setWords((prev) => [...prev, ...cards]);
+        await handleUpdateSettings({ activeBookId: bookId });
+        notify(`已离线安装「${pack.name}」（共 ${cards.length} 词）`);
+      } catch {
+        notify('安装词书失败，请检查本地存储空间');
+      }
+    },
+    [handleUpdateSettings, notify]
+  );
+
   const handleResetBook = useCallback(
     async (bookId: string) => {
       try {
         await resetBookProgress(bookId);
+        clearBookSessions(bookId);
         setWords((prev) =>
           prev.map((w) =>
             w.bookId === bookId
@@ -295,10 +399,11 @@ export function App() {
     async (bookId: string) => {
       try {
         await deleteBook(bookId);
+        clearBookSessions(bookId);
         const nextBooks = books.filter((b) => b.id !== bookId);
         setBooks(nextBooks);
         setWords((prev) => prev.filter((w) => w.bookId !== bookId));
-        if (settings.activeBookId === bookId) {
+        if (settingsRef.current.activeBookId === bookId) {
           await handleUpdateSettings({ activeBookId: nextBooks[0]?.id ?? null });
         }
         notify('已删除词书');
@@ -306,7 +411,7 @@ export function App() {
         notify('删除词书失败，请重试');
       }
     },
-    [books, handleUpdateSettings, notify, settings.activeBookId]
+    [books, handleUpdateSettings, notify]
   );
 
   const handleAddWord = useCallback(
@@ -358,6 +463,90 @@ export function App() {
     [notify]
   );
 
+  const handleBulkDeleteWords = useCallback(
+    async (wordIds: string[]) => {
+      if (wordIds.length === 0) return;
+      try {
+        await deleteWordsBulk(wordIds);
+        const idSet = new Set(wordIds);
+        setWords((prev) => prev.filter((w) => !idSet.has(w.id)));
+        notify(`已批量删除 ${wordIds.length} 个单词`);
+      } catch {
+        notify('批量删除失败，请重试');
+      }
+    },
+    [notify]
+  );
+
+  const handleBulkMoveWords = useCallback(
+    async (wordIds: string[], targetBookId: string) => {
+      if (wordIds.length === 0) return;
+      try {
+        await moveWordsToBook(wordIds, targetBookId);
+        const idSet = new Set(wordIds);
+        setWords((prev) =>
+          prev.map((w) => (idSet.has(w.id) ? { ...w, bookId: targetBookId } : w))
+        );
+        const target = books.find((b) => b.id === targetBookId);
+        notify(`已移动 ${wordIds.length} 词到「${target?.name ?? '目标词书'}」`);
+      } catch {
+        notify('批量移动失败，请重试');
+      }
+    },
+    [books, notify]
+  );
+
+  const handleBulkResetWords = useCallback(
+    async (wordIds: string[]) => {
+      if (wordIds.length === 0) return;
+      try {
+        await resetWordsProgressBulk(wordIds);
+        const idSet = new Set(wordIds);
+        setWords((prev) =>
+          prev.map((w) =>
+            idSet.has(w.id)
+              ? {
+                  ...w,
+                  status: 'new',
+                  intervalDays: 0,
+                  reps: 0,
+                  lapses: 0,
+                  nextReviewDate: null,
+                  learnedDate: null,
+                  lastReviewedAt: null,
+                }
+              : w
+          )
+        );
+        clearAllSessions();
+        notify(`已重置 ${wordIds.length} 个单词为未学`);
+      } catch {
+        notify('批量重置失败，请重试');
+      }
+    },
+    [notify]
+  );
+
+  const handleBulkStarWords = useCallback(
+    async (wordIds: string[], starred: boolean) => {
+      if (wordIds.length === 0) return;
+      const idSet = new Set(wordIds);
+      const updatedCards = words
+        .filter((w) => idSet.has(w.id))
+        .map((w) => normalizeWordCard({ ...w, starred }));
+      try {
+        await saveWordsBulk(updatedCards);
+        setWords((prev) =>
+          prev.map((w) => (idSet.has(w.id) ? { ...w, starred } : w))
+        );
+        notify(starred ? `已标星 ${wordIds.length} 个单词` : `已取消 ${wordIds.length} 个星标`);
+      } catch {
+        notify('批量更新星标失败');
+      }
+    },
+    [notify, words]
+  );
+
   const handleUpdateWord = useCallback(
     async (updated: WordCard) => {
       const normalized = normalizeWordCard(updated);
@@ -388,7 +577,7 @@ export function App() {
     [books, notify]
   );
 
-  const handleExportBook = useCallback(
+  const handleExportBookJson = useCallback(
     (bookId: string) => {
       const book = books.find((b) => b.id === bookId);
       if (!book) return;
@@ -405,18 +594,46 @@ export function App() {
           derivatives: w.derivatives,
           synonyms: w.synonyms,
         }));
-      const json = JSON.stringify(list, null, 2);
-      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${book.name}-${todayKey}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      notify(`已导出词书「${book.name}」`);
+      downloadBlob(
+        `${book.name}-${todayKey}.json`,
+        JSON.stringify(list, null, 2),
+        'application/json;charset=utf-8'
+      );
+      notify(`已导出词书 JSON「${book.name}」`);
     },
     [books, notify, todayKey, words]
   );
+
+  const handleExportBookCsv = useCallback(
+    (bookId: string) => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) return;
+      const list = words.filter((w) => w.bookId === bookId);
+      downloadBlob(
+        `${book.name}-${todayKey}.csv`,
+        exportWordsToCsv(list),
+        'text/csv;charset=utf-8',
+        true
+      );
+      notify(`已导出 Excel 表格 CSV「${book.name}」`);
+    },
+    [books, notify, todayKey, words]
+  );
+
+  const handleExportHardWordsCsv = useCallback(() => {
+    const hard = words.filter(isHardWord);
+    if (hard.length === 0) {
+      notify('暂无星标或高频遗忘难词');
+      return;
+    }
+    downloadBlob(
+      `难词错题本-${todayKey}.csv`,
+      exportWordsToCsv(hard),
+      'text/csv;charset=utf-8',
+      true
+    );
+    notify(`已导出难词错题本（共 ${hard.length} 词）`);
+  }, [notify, todayKey, words]);
 
   const handleImportSubmit = useCallback(
     async (payload: ImportSubmitPayload) => {
@@ -524,37 +741,72 @@ export function App() {
 
   const handleExportBackup = useCallback(async () => {
     try {
-      const nextSettings: AppSettings = { ...settings, lastBackupAt: Date.now() };
+      const nextSettings: AppSettings = { ...settingsRef.current, lastBackupAt: Date.now() };
       await saveSettings(nextSettings);
+      settingsRef.current = nextSettings;
       setSettings(nextSettings);
       const payload = await exportAllData();
-      const json = JSON.stringify(payload, null, 2);
-      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `倍增词典备份-${todayKey}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBlob(
+        `倍增词典备份-${todayKey}.json`,
+        JSON.stringify(payload, null, 2),
+        'application/json;charset=utf-8'
+      );
       notify('已导出本地备份文件');
     } catch {
       notify('导出备份失败，请重试');
     }
-  }, [notify, settings, todayKey]);
+  }, [notify, todayKey]);
 
-  const handleImportBackup = useCallback(
-    async (file: File) => {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      if (!validateBackupPayload(parsed)) {
-        throw new Error('备份文件格式不匹配，请选择从本应用导出的 JSON 备份。');
-      }
-      await importAllData(parsed);
+  const handleCopyBackupJson = useCallback(async () => {
+    try {
+      const nextSettings: AppSettings = { ...settingsRef.current, lastBackupAt: Date.now() };
+      await saveSettings(nextSettings);
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
+      const payload = await exportAllData();
+      const text = JSON.stringify(payload);
+      await navigator.clipboard.writeText(text);
+      notify('完整备份 JSON 已复制到剪贴板');
+    } catch {
+      notify('复制失败，请使用「导出本地备份」按钮');
+    }
+  }, [notify]);
+
+  const handleRestoreBackupPayload = useCallback(
+    async (payload: BackupPayload) => {
+      await importAllData(payload);
+      clearAllSessions();
       await reloadAll();
       notify('备份恢复成功');
     },
     [notify, reloadAll]
   );
+
+  const handleImportBackupText = useCallback(
+    async (text: string) => {
+      const parsed = JSON.parse(text) as unknown;
+      if (!validateBackupPayload(parsed)) {
+        throw new Error('备份格式不匹配，请使用从本应用导出的完整 JSON 备份。');
+      }
+      await handleRestoreBackupPayload(parsed);
+    },
+    [handleRestoreBackupPayload]
+  );
+
+  const handleImportBackup = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      await handleImportBackupText(text);
+    },
+    [handleImportBackupText]
+  );
+
+  const openLookupWord = useCallback((wordText: string) => {
+    setSearchInitialQuery(wordText);
+    setShowSearch(true);
+  }, []);
+
+  const anyModalOpen = showImport || showSearch || showAudio || editingWord !== null;
 
   if (loading) {
     return (
@@ -583,6 +835,14 @@ export function App() {
       learnBadge={learnBadge}
       reviewBadge={reviewBadge}
       activeBookName={activeBook?.name ?? ''}
+      onOpenSearch={() => {
+        setSearchInitialQuery('');
+        setShowSearch(true);
+      }}
+      onOpenAudio={() => {
+        setCustomAudioList(null);
+        setShowAudio(true);
+      }}
     >
       {activeTab === 'home' && (
         <DashboardView
@@ -600,6 +860,10 @@ export function App() {
             setReviewInitialScope('hard');
             setActiveTab('review');
           }}
+          onOpenAudio={() => {
+            setCustomAudioList(null);
+            setShowAudio(true);
+          }}
           onExportBackup={handleExportBackup}
           onOpenImport={() => setShowImport(true)}
         />
@@ -609,13 +873,16 @@ export function App() {
         <LearnView
           activeBook={activeBook}
           bookWords={activeBookWords}
+          allWords={words}
           todayLog={todayLog}
           settings={settings}
           todayKey={todayKey}
-          modalOpen={showImport}
+          modalOpen={anyModalOpen}
           onCommitCard={handleCommitCard}
           onUndoCard={handleCommitCard}
           onUpdateWord={handleUpdateWord}
+          onEditWord={(card) => setEditingWord(card)}
+          onLookupWord={openLookupWord}
           onChangeStudyMode={(studyMode: StudyMode) =>
             void handleUpdateSettings({ studyMode })
           }
@@ -634,11 +901,13 @@ export function App() {
           todayLog={todayLog}
           settings={settings}
           todayKey={todayKey}
-          modalOpen={showImport}
+          modalOpen={anyModalOpen}
           initialScope={reviewInitialScope}
           onCommitCard={handleCommitCard}
           onUndoCard={handleCommitCard}
           onUpdateWord={handleUpdateWord}
+          onEditWord={(card) => setEditingWord(card)}
+          onLookupWord={openLookupWord}
           onChangeStudyMode={(studyMode: StudyMode) =>
             void handleUpdateSettings({ studyMode })
           }
@@ -654,13 +923,26 @@ export function App() {
           todayKey={todayKey}
           onSelectBook={(id) => void handleSelectBook(id)}
           onCreateBook={handleCreateBook}
+          onInstallBuiltInPack={handleInstallBuiltInPack}
           onRenameBook={handleRenameBook}
-          onExportBook={handleExportBook}
+          onExportBookJson={handleExportBookJson}
+          onExportBookCsv={handleExportBookCsv}
+          onExportHardWordsCsv={handleExportHardWordsCsv}
           onResetBook={handleResetBook}
           onDeleteBook={handleDeleteBook}
           onAddWord={handleAddWord}
           onUpdateWord={handleUpdateWord}
+          onEditWord={(card) => setEditingWord(card)}
           onDeleteWord={handleDeleteWord}
+          onBulkDeleteWords={handleBulkDeleteWords}
+          onBulkMoveWords={handleBulkMoveWords}
+          onBulkResetWords={handleBulkResetWords}
+          onBulkStarWords={handleBulkStarWords}
+          onPlayAudioList={(title, list) => {
+            setCustomAudioList({ title, words: list });
+            setShowAudio(true);
+          }}
+          onLookupWord={openLookupWord}
           onOpenImport={() => setShowImport(true)}
         />
       )}
@@ -669,18 +951,64 @@ export function App() {
         <SettingsView
           settings={settings}
           pwaStatus={pwaStatus}
+          canInstallPwa={canInstallPwa}
           onUpdateSettings={handleUpdateSettings}
           onExportBackup={handleExportBackup}
+          onCopyBackupJson={handleCopyBackupJson}
           onImportBackup={handleImportBackup}
+          onImportBackupText={handleImportBackupText}
         />
       )}
 
       {showImport && (
         <ImportModal
           books={books}
+          words={words}
           defaultBookId={activeBook?.id ?? null}
           onClose={() => setShowImport(false)}
           onImport={handleImportSubmit}
+          onRestoreBackupPayload={handleRestoreBackupPayload}
+        />
+      )}
+
+      {showSearch && (
+        <QuickSearchModal
+          books={books}
+          words={words}
+          settings={settings}
+          todayKey={todayKey}
+          initialQuery={searchInitialQuery}
+          onUpdateWord={handleUpdateWord}
+          onEditWord={(card) => setEditingWord(card)}
+          onClose={() => setShowSearch(false)}
+        />
+      )}
+
+      {showAudio && (
+        <AudioPlayerModal
+          books={books}
+          words={words}
+          activeBookId={activeBook?.id ?? null}
+          todayKey={todayKey}
+          settings={settings}
+          customPlaylist={customAudioList}
+          onClose={() => {
+            setShowAudio(false);
+            setCustomAudioList(null);
+          }}
+        />
+      )}
+
+      {editingWord && (
+        <WordEditModal
+          card={editingWord}
+          todayKey={todayKey}
+          masteryThresholdDays={settings.masteryThresholdDays}
+          onSave={async (updated) => {
+            await handleUpdateWord(updated);
+            notify(`已更新词条：${updated.word}`);
+          }}
+          onClose={() => setEditingWord(null)}
         />
       )}
 

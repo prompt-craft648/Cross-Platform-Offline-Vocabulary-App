@@ -136,3 +136,27 @@ export function clearReviewSession(
     // Ignore storage errors
   }
 }
+
+export function clearBookSessions(bookId: string): void {
+  clearLearnSession(bookId);
+  clearReviewSession('book', bookId);
+  clearReviewSession('all', null);
+  clearReviewSession('hard', null);
+}
+
+export function clearAllSessions(): void {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && (k.startsWith(LEARN_KEY_PREFIX) || k.startsWith(REVIEW_KEY_PREFIX))) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}

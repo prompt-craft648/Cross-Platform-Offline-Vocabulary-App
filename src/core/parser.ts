@@ -3,6 +3,7 @@ import type {
   ExampleSentence,
   PronunciationEntry,
   RelatedWordEntry,
+  WordCard,
   WordFormEntry,
 } from '../types/models';
 
@@ -806,4 +807,98 @@ export function generateSampleJson(): string {
     null,
     2
   );
+}
+
+function escapeCsvCell(val: string): string {
+  const s = val ?? '';
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Export an array of WordCards to Excel-compatible RFC-4180 CSV with full dictionary fields.
+ */
+export function exportWordsToCsv(words: WordCard[]): string {
+  const headers = [
+    'word',
+    'phonetic',
+    'meaning',
+    'englishMeaning',
+    'example',
+    'exampleZh',
+    'wordForms',
+    'collocations',
+    'derivatives',
+    'synonyms',
+    'note',
+    'starred',
+  ];
+  const lines = [headers.join(',')];
+
+  for (const w of words) {
+    const phonetic =
+      w.pronunciations.length > 0
+        ? w.pronunciations
+            .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
+            .join('; ')
+        : w.phonetic;
+    const ex = w.examples[0] ?? (w.example ? { en: w.example, zh: '' } : null);
+    const wordForms = w.wordForms.map((wf) => `${wf.label}:${wf.form}`).join('; ');
+    const collocations = w.collocations
+      .map((c) => (c.meaning ? `${c.phrase}=${c.meaning}` : c.phrase))
+      .join('; ');
+    const derivatives = w.derivatives
+      .map((d) => `${d.word}${d.pos ? ` (${d.pos})` : ''}${d.meaning ? ` ${d.meaning}` : ''}`)
+      .join('; ');
+    const synonyms = w.synonyms
+      .map((s) => `${s.word}${s.pos ? ` (${s.pos})` : ''}${s.meaning ? ` ${s.meaning}` : ''}`)
+      .join('; ');
+
+    const row = [
+      w.word,
+      phonetic,
+      w.meaning,
+      w.englishMeaning,
+      ex?.en ?? '',
+      ex?.zh ?? '',
+      wordForms,
+      collocations,
+      derivatives,
+      synonyms,
+      w.note,
+      w.starred ? '1' : '0',
+    ].map(escapeCsvCell);
+
+    lines.push(row.join(','));
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Decode a local text file as UTF-8 first, automatically falling back to GBK/GB18030
+ * when Chinese Windows ANSI/CSV files contain replacement characters (\uFFFD).
+ */
+export async function decodeTextFileSmart(file: File): Promise<string> {
+  if (typeof file.arrayBuffer !== 'function' || typeof TextDecoder === 'undefined') {
+    return file.text();
+  }
+  const buffer = await file.arrayBuffer();
+  const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
+  if (!utf8.includes('\uFFFD')) {
+    return utf8;
+  }
+  for (const enc of ['gb18030', 'gbk']) {
+    try {
+      const decoded = new TextDecoder(enc, { fatal: false }).decode(buffer);
+      if (decoded && !decoded.includes('\uFFFD')) {
+        return decoded;
+      }
+    } catch {
+      // Encoding unsupported in this environment; try next
+    }
+  }
+  return utf8;
 }

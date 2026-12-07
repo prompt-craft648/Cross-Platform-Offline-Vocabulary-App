@@ -143,3 +143,99 @@ export function speakWord(
     return false;
   }
 }
+
+export function stopSpeaking(): void {
+  if (!isSpeechSupported()) return;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {
+    // Ignore
+  }
+}
+
+function pickChineseVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | undefined {
+  const zhLocal = voices.find(
+    (v) => normalizeLangTag(v.lang).startsWith('zh') && v.localService
+  );
+  const zhAny = voices.find((v) => normalizeLangTag(v.lang).startsWith('zh'));
+  return zhLocal ?? zhAny;
+}
+
+/**
+ * Speak Chinese meaning text using built-in offline Web Speech API.
+ */
+export function speakChinese(text: string, rate: number = 1.0): boolean {
+  if (!isSpeechSupported() || !text.trim()) return false;
+  try {
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utterance = new SpeechSynthesisUtterance(text.trim());
+    utterance.lang = 'zh-CN';
+    utterance.rate = Math.max(0.7, Math.min(1.5, rate));
+    const voices = getAvailableVoices();
+    const chosen = pickChineseVoice(voices);
+    if (chosen) utterance.voice = chosen;
+    synth.speak(utterance);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Promise-based speech helper for sequential Walkman audio playback,
+ * with a safety timeout so mobile Safari/Android never stalls the playlist.
+ */
+export function speakUtteranceAsync(
+  text: string,
+  lang: 'en-US' | 'en-GB' | 'zh-CN',
+  rate: number = 1.0,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted || !isSpeechSupported() || !text.trim()) {
+      resolve();
+      return;
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(safetyTimer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+
+    const onAbort = () => {
+      stopSpeaking();
+      finish();
+    };
+
+    // Rough upper bound so stalled mobile browsers still advance cleanly
+    const estimatedMs = Math.max(4500, Math.min(20_000, text.length * 160));
+    const safetyTimer = window.setTimeout(finish, estimatedMs);
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      const utterance = new SpeechSynthesisUtterance(text.trim());
+      utterance.lang = lang;
+      utterance.rate = Math.max(0.6, Math.min(1.5, rate));
+      const voices = getAvailableVoices();
+      const chosen =
+        lang === 'zh-CN' ? pickChineseVoice(voices) : pickBestVoice(voices, lang);
+      if (chosen) utterance.voice = chosen;
+
+      utterance.onend = finish;
+      utterance.onerror = finish;
+      synth.speak(utterance);
+    } catch {
+      finish();
+    }
+  });
+}

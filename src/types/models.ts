@@ -4,9 +4,15 @@ export type ReviewRating = 'forgot' | 'fuzzy' | 'known';
 
 export type LearnAction = 'learned' | 'again' | 'known_already';
 
-export type ThemeMode = 'system' | 'light' | 'dark';
+export type ThemeMode = 'system' | 'light' | 'dark' | 'sepia' | 'forest';
 
-export type StudyMode = 'en-to-zh' | 'listen' | 'zh-to-en' | 'spell';
+export type StudyMode = 'en-to-zh' | 'listen' | 'zh-to-en' | 'spell' | 'quiz';
+
+export type LearnOrder = 'sequential' | 'random' | 'short-first';
+
+export type ReviewOrder = 'overdue-first' | 'hard-first' | 'random';
+
+export type FontScale = 'normal' | 'large' | 'xlarge';
 
 export interface PronunciationEntry {
   pos?: string;
@@ -81,6 +87,7 @@ export interface DailyLog {
   forgot: number;
   fuzzy: number;
   known: number;
+  studySeconds?: number;
 }
 
 export interface AppSettings {
@@ -96,6 +103,11 @@ export interface AppSettings {
   speechRate: number;
   theme: ThemeMode;
   studyMode: StudyMode;
+  learnOrder: LearnOrder;
+  reviewOrder: ReviewOrder;
+  soundEffects: boolean;
+  fontScale: FontScale;
+  hideExampleZhByDefault: boolean;
   lastBackupAt: number | null;
 }
 
@@ -121,6 +133,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   speechRate: 1.0,
   theme: 'system',
   studyMode: 'en-to-zh',
+  learnOrder: 'sequential',
+  reviewOrder: 'overdue-first',
+  soundEffects: true,
+  fontScale: 'normal',
+  hideExampleZhByDefault: false,
   lastBackupAt: null,
 };
 

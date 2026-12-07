@@ -14,14 +14,21 @@ import {
   applyReviewRating,
   calcLearnSessionGap,
   calcNextInterval,
+  computeAchievements,
   computeActivityHeatmap,
+  computeEstimatedFinishDays,
   computeReviewAccuracy,
   computeReviewForecast,
+  computeSpellingDiff,
   computeStreak,
+  computeTotalStudySeconds,
+  generateQuizChoices,
   getIntervalSequencePreview,
   getLearnGapPreview,
   isDueForReview,
   isHardWord,
+  orderDueWords,
+  orderNewWords,
 } from './srs';
 
 function makeWord(overrides: Partial<WordCard> = {}): WordCard {
@@ -287,5 +294,62 @@ describe('SRS x1.5 engine', () => {
       forgot: 3,
       ratePct: 76,
     });
+  });
+
+  it('orders new and due words according to user preference', () => {
+    const words = [
+      makeWord({ id: '1', word: 'extraordinary', createdAt: 10, lapses: 0, intervalDays: 8, nextReviewDate: '2026-11-29' }),
+      makeWord({ id: '2', word: 'act', createdAt: 20, lapses: 3, starred: true, intervalDays: 1, nextReviewDate: '2026-11-28' }),
+      makeWord({ id: '3', word: 'lucid', createdAt: 30, lapses: 1, intervalDays: 3, nextReviewDate: '2026-11-27' }),
+    ];
+
+    expect(orderNewWords(words, 'sequential').map((w) => w.id)).toEqual(['1', '2', '3']);
+    expect(orderNewWords(words, 'short-first').map((w) => w.id)).toEqual(['2', '3', '1']);
+    expect(orderNewWords(words, 'random')).toHaveLength(3);
+
+    expect(orderDueWords(words, 'overdue-first').map((w) => w.id)).toEqual(['3', '2', '1']);
+    expect(orderDueWords(words, 'hard-first').map((w) => w.id)).toEqual(['2', '3', '1']);
+  });
+
+  it('generates smart POS-aware quiz choices without duplicates', () => {
+    const target = makeWord({ id: 't', word: 'retain', meaning: 'v. 保留；记住' });
+    const pool = [
+      target,
+      makeWord({ id: 'v1', word: 'mitigate', meaning: 'v. 减轻' }),
+      makeWord({ id: 'v2', word: 'abandon', meaning: 'v. 放弃' }),
+      makeWord({ id: 'v3', word: 'allocate', meaning: 'v. 分配' }),
+      makeWord({ id: 'n1', word: 'catalyst', meaning: 'n. 催化剂' }),
+    ];
+    const choices = generateQuizChoices(target, pool, 4);
+    expect(choices).toHaveLength(4);
+    expect(choices.some((c) => c.id === 't')).toBe(true);
+    // All 3 distractors should come from same-POS verbs before picking noun
+    expect(choices.every((c) => c.meaning.startsWith('v.'))).toBe(true);
+  });
+
+  it('computes intelligent LCS spelling diffs, finish estimates, study seconds, and achievements', () => {
+    // Missing one letter 'e' in "resilient" -> "rsilient" should still keep "r" and "silient" ok!
+    const diff = computeSpellingDiff('resilient', 'rsilient');
+    expect(diff.filter((c) => c.state === 'ok')).toHaveLength(8);
+    expect(diff[1]).toEqual({ char: 'e', state: 'err' });
+
+    const emptyDiff = computeSpellingDiff('cat', '');
+    expect(emptyDiff.every((c) => c.state === 'miss')).toBe(true);
+
+    expect(computeEstimatedFinishDays(0, 20)).toBeNull();
+    expect(computeEstimatedFinishDays(45, 20)).toBe(3);
+
+    const logs: DailyLog[] = [
+      { date: '2026-11-28', newLearned: 5, reviewed: 10, forgot: 0, fuzzy: 0, known: 10, studySeconds: 120 },
+      { date: '2026-11-29', newLearned: 6, reviewed: 15, forgot: 0, fuzzy: 0, known: 15, studySeconds: 185 },
+    ];
+    expect(computeTotalStudySeconds(logs)).toBe(305);
+
+    const learnedWords = Array.from({ length: 12 }, (_, idx) =>
+      makeWord({ id: `w-${idx}`, status: 'review' })
+    );
+    const badges = computeAchievements(learnedWords, logs, [], '2026-11-29');
+    expect(badges.find((b) => b.id === 'first-10')?.unlocked).toBe(true);
+    expect(badges.find((b) => b.id === 'centurion')?.unlocked).toBe(false);
   });
 });

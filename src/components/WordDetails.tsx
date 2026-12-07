@@ -1,4 +1,5 @@
-import { Volume2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowUpRight, Eye, EyeOff, Volume2 } from 'lucide-react';
 import type { WordCard } from '../types/models';
 import { speakWord } from '../utils/speech';
 
@@ -72,25 +73,40 @@ interface WordDetailsProps {
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
   showChineseFirst?: boolean;
+  hideExampleZhByDefault?: boolean;
+  libraryWords?: Set<string>;
+  onLookupWord?: (word: string) => void;
 }
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function renderHighlightedSentence(sentence: string, word: string) {
+function renderHighlightedSentence(sentence: string, card: WordCard) {
   if (!sentence) return null;
-  const clean = word.trim();
-  if (!clean) return sentence;
+  const targets = new Set<string>();
+  const base = card.word.trim();
+  if (base) targets.add(base);
+  for (const wf of card.wordForms) {
+    const f = wf.form.trim();
+    if (f.length >= 2) targets.add(f);
+  }
+  if (targets.size === 0) return sentence;
+
+  // Sort longer tokens first so e.g. "recorded" matches before "record"
+  const sorted = Array.from(targets).sort((a, b) => b.length - a.length);
   try {
-    const regex = new RegExp(`(${escapeRegExp(clean)}\\w*)`, 'gi');
+    const pattern = sorted
+      .map((t) =>
+        /^[a-zA-Z]/.test(t)
+          ? `\\b${escapeRegExp(t)}[a-zA-Z']*`
+          : escapeRegExp(t)
+      )
+      .join('|');
+    const regex = new RegExp(`(${pattern})`, 'gi');
     const parts = sentence.split(regex);
     return parts.map((part, idx) =>
-      part.toLowerCase().startsWith(clean.toLowerCase()) ? (
-        <mark key={idx}>{part}</mark>
-      ) : (
-        <span key={idx}>{part}</span>
-      )
+      idx % 2 === 1 ? <mark key={idx}>{part}</mark> : <span key={idx}>{part}</span>
     );
   } catch {
     return sentence;
@@ -102,13 +118,24 @@ export function WordDetails({
   speechLang,
   speechRate,
   showChineseFirst = true,
+  hideExampleZhByDefault = false,
+  libraryWords,
+  onLookupWord,
 }: WordDetailsProps) {
+  const [hideZh, setHideZh] = useState(hideExampleZhByDefault);
+
+  useEffect(() => {
+    setHideZh(hideExampleZhByDefault);
+  }, [card.id, hideExampleZhByDefault]);
+
   const examples =
     card.examples.length > 0
       ? card.examples
       : card.example
       ? [{ en: card.example, zh: '' }]
       : [];
+
+  const hasAnyExampleZh = examples.some((ex) => Boolean(ex.zh));
 
   const chineseBlock = (
     <div key="zh-def" className="meaning-block">
@@ -151,13 +178,28 @@ export function WordDetails({
       {/* Bilingual Examples */}
       {examples.length > 0 && (
         <div className="detail-section">
-          <div className="detail-title">双语例句</div>
+          <div className="row-between">
+            <div className="detail-title">双语例句</div>
+            {hasAnyExampleZh && (
+              <button
+                type="button"
+                className="detail-inline-toggle"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHideZh((v) => !v);
+                }}
+              >
+                {hideZh ? <Eye size={12} /> : <EyeOff size={12} />}
+                <span>{hideZh ? '显示中译' : '隐藏中译'}</span>
+              </button>
+            )}
+          </div>
           <div className="stack-sm">
             {examples.map((ex, idx) => (
               <div key={idx} className="example-card">
                 <div className="example-en-row">
                   <div className="example-en">
-                    {renderHighlightedSentence(ex.en, card.word)}
+                    {renderHighlightedSentence(ex.en, card)}
                   </div>
                   <button
                     type="button"
@@ -171,7 +213,21 @@ export function WordDetails({
                     <Volume2 size={13} />
                   </button>
                 </div>
-                {ex.zh && <div className="example-zh">{ex.zh}</div>}
+                {ex.zh &&
+                  (hideZh ? (
+                    <button
+                      type="button"
+                      className="example-zh-hidden"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHideZh(false);
+                      }}
+                    >
+                      点击显示例句中文翻译
+                    </button>
+                  ) : (
+                    <div className="example-zh">{ex.zh}</div>
+                  ))}
               </div>
             ))}
           </div>
@@ -229,23 +285,40 @@ export function WordDetails({
             <div className="detail-section">
               <div className="detail-title">派生词</div>
               <div className="related-list">
-                {card.derivatives.map((item, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    className="related-pill"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      speakWord(item.word, speechLang, speechRate);
-                    }}
-                  >
-                    <strong>{item.word}</strong>
-                    {item.pos && <span className="related-pos">{item.pos}</span>}
-                    {item.meaning && (
-                      <span className="related-meaning">{item.meaning}</span>
-                    )}
-                  </button>
-                ))}
+                {card.derivatives.map((item, idx) => {
+                  const inLib = libraryWords?.has(item.word.toLowerCase());
+                  return (
+                    <span key={idx} className="related-pill-group">
+                      <button
+                        type="button"
+                        className="related-pill"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          speakWord(item.word, speechLang, speechRate);
+                        }}
+                      >
+                        <strong>{item.word}</strong>
+                        {item.pos && <span className="related-pos">{item.pos}</span>}
+                        {item.meaning && (
+                          <span className="related-meaning">{item.meaning}</span>
+                        )}
+                      </button>
+                      {inLib && onLookupWord && (
+                        <button
+                          type="button"
+                          className="related-jump-btn"
+                          title={`在词库中查看「${item.word}」`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onLookupWord(item.word);
+                          }}
+                        >
+                          <ArrowUpRight size={12} />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -254,23 +327,40 @@ export function WordDetails({
             <div className="detail-section">
               <div className="detail-title">近义词</div>
               <div className="related-list">
-                {card.synonyms.map((item, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    className="related-pill synonym"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      speakWord(item.word, speechLang, speechRate);
-                    }}
-                  >
-                    <strong>{item.word}</strong>
-                    {item.pos && <span className="related-pos">{item.pos}</span>}
-                    {item.meaning && (
-                      <span className="related-meaning">{item.meaning}</span>
-                    )}
-                  </button>
-                ))}
+                {card.synonyms.map((item, idx) => {
+                  const inLib = libraryWords?.has(item.word.toLowerCase());
+                  return (
+                    <span key={idx} className="related-pill-group">
+                      <button
+                        type="button"
+                        className="related-pill synonym"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          speakWord(item.word, speechLang, speechRate);
+                        }}
+                      >
+                        <strong>{item.word}</strong>
+                        {item.pos && <span className="related-pos">{item.pos}</span>}
+                        {item.meaning && (
+                          <span className="related-meaning">{item.meaning}</span>
+                        )}
+                      </button>
+                      {inLib && onLookupWord && (
+                        <button
+                          type="button"
+                          className="related-jump-btn"
+                          title={`在词库中查看「${item.word}」`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onLookupWord(item.word);
+                          }}
+                        >
+                          <ArrowUpRight size={12} />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}

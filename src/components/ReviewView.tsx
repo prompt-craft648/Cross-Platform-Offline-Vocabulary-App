@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Eye,
   Headphones,
+  Maximize2,
+  Minimize2,
   RotateCw,
   Star,
   Undo2,
@@ -10,8 +12,10 @@ import {
 import {
   applyReviewRating,
   calcNextInterval,
+  generateQuizChoices,
   isDueForReview,
   isHardWord,
+  orderDueWords,
 } from '../core/srs';
 import type {
   AppSettings,
@@ -28,15 +32,19 @@ import {
   saveReviewSession,
 } from '../utils/sessionStore';
 import { triggerHaptic } from '../utils/haptics';
+import { playSoundFx } from '../utils/soundFx';
 import { speakWord } from '../utils/speech';
 import { useSwipeCard } from '../utils/useSwipeCard';
 import { CelebrationBurst } from './CelebrationBurst';
 import {
   CardMetaBar,
+  QuizPrompt,
+  QuizResultBanner,
   SessionSummaryCard,
   SpellingPrompt,
   SpellingResultBanner,
   StudyModeSwitcher,
+  type QuizCheckResult,
   type SpellingCheckResult,
 } from './StudyCardTools';
 import { PronunciationRow, WordDetails } from './WordDetails';
@@ -58,6 +66,8 @@ interface ReviewViewProps {
     logDelta: Partial<Omit<DailyLog, 'date'>>
   ) => Promise<void>;
   onUpdateWord: (updatedCard: WordCard) => Promise<void>;
+  onEditWord: (card: WordCard) => void;
+  onLookupWord: (word: string) => void;
   onChangeStudyMode: (mode: StudyMode) => void;
   onGoToLearn: () => void;
 }
@@ -82,6 +92,8 @@ export function ReviewView({
   onCommitCard,
   onUndoCard,
   onUpdateWord,
+  onEditWord,
+  onLookupWord,
   onChangeStudyMode,
   onGoToLearn,
 }: ReviewViewProps) {
@@ -96,14 +108,18 @@ export function ReviewView({
   const [extraReviewQuota, setExtraReviewQuota] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const lastTickRef = useRef<number>(Date.now());
+  const loggedSecRef = useRef<number>(0);
+  const [zenMode, setZenMode] = useState(false);
 
   const [revealed, setRevealed] = useState(false);
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
+  const [quizResult, setQuizResult] = useState<QuizCheckResult | null>(null);
   const [undoStack, setUndoStack] = useState<ReviewUndoEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [exitAnim, setExitAnim] = useState<'good' | 'again' | 'fuzzy' | null>(null);
   const exitingRef = useRef(false);
   const hydratedKeyRef = useRef<string>('');
+  const celebratedRef = useRef(false);
 
   useEffect(() => {
     if (initialScope) {
@@ -116,12 +132,18 @@ export function ReviewView({
     [allWords]
   );
 
+  const libraryWords = useMemo(
+    () => new Set(allWords.map((w) => w.word.toLowerCase())),
+    [allWords]
+  );
+
   const allDueWords = useMemo(
     () =>
-      allWords
-        .filter((w) => isDueForReview(w, todayKey))
-        .sort((a, b) => (a.nextReviewDate ?? '').localeCompare(b.nextReviewDate ?? '')),
-    [allWords, todayKey]
+      orderDueWords(
+        allWords.filter((w) => isDueForReview(w, todayKey)),
+        settings.reviewOrder
+      ),
+    [allWords, settings.reviewOrder, todayKey]
   );
 
   const bookDueWords = useMemo(
@@ -149,13 +171,14 @@ export function ReviewView({
 
   const bookKey = activeBook?.id ?? null;
 
-  const bumpElapsed = useCallback(() => {
+  const bumpElapsed = useCallback((): number => {
     const now = Date.now();
     const delta = Math.min(60_000, Math.max(0, now - lastTickRef.current));
     lastTickRef.current = now;
     if (delta > 0) {
       setElapsedMs((prev) => prev + delta);
     }
+    return delta;
   }, []);
 
   useEffect(() => {
@@ -175,6 +198,7 @@ export function ReviewView({
     const sessionKey = `${scope}:${bookKey ?? 'none'}:${todayKey}`;
     hydratedKeyRef.current = sessionKey;
     setExtraReviewQuota(0);
+    celebratedRef.current = false;
 
     const saved = loadReviewSession(scope, bookKey, todayKey);
     if (saved) {
@@ -186,9 +210,11 @@ export function ReviewView({
         setSessionTotal(Math.max(saved.sessionTotal, validIds.length + saved.sessionDone));
         setSessionDone(saved.sessionDone);
         setElapsedMs(saved.elapsedMs);
+        loggedSecRef.current = Math.floor(saved.elapsedMs / 1000);
         lastTickRef.current = Date.now();
         setRevealed(false);
         setSpellResult(null);
+        setQuizResult(null);
         setUndoStack([]);
         return;
       }
@@ -206,9 +232,11 @@ export function ReviewView({
     setSessionTotal(ids.length);
     setSessionDone(0);
     setElapsedMs(0);
+    loggedSecRef.current = 0;
     lastTickRef.current = Date.now();
     setRevealed(false);
     setSpellResult(null);
+    setQuizResult(null);
     setUndoStack([]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, bookKey, todayKey]);
@@ -256,6 +284,18 @@ export function ReviewView({
     Boolean(currentCard) && scope === 'hard' && !isDueForReview(currentCard!, todayKey);
 
   useEffect(() => {
+    if (!currentCard && sessionDone > 0 && !celebratedRef.current) {
+      celebratedRef.current = true;
+      playSoundFx('celebrate', settings.soundEffects);
+    }
+  }, [currentCard, sessionDone, settings.soundEffects]);
+
+  const quizChoices = useMemo(() => {
+    if (!currentCard || settings.studyMode !== 'quiz') return [];
+    return generateQuizChoices(currentCard, allWords, 4);
+  }, [allWords, currentCard?.id, isRetryPass, settings.studyMode]);
+
+  useEffect(() => {
     if (currentCard && settings.autoSpeak) {
       const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
       speakWord(firstText, settings.speechLang, settings.speechRate);
@@ -272,9 +312,12 @@ export function ReviewView({
       setSessionTotal(validIds.length);
       setSessionDone(0);
       setElapsedMs(0);
+      loggedSecRef.current = 0;
       lastTickRef.current = Date.now();
+      celebratedRef.current = false;
       setRevealed(false);
       setSpellResult(null);
+      setQuizResult(null);
       setUndoStack([]);
     },
     [wordMap]
@@ -283,7 +326,7 @@ export function ReviewView({
   const handleRating = useCallback(
     async (rating: ReviewRating) => {
       if (!currentCard || busy) return;
-      bumpElapsed();
+      const addedMs = bumpElapsed();
 
       const prevQueue = [...activeQueue];
       const prevRequeued = [...requeuedIds];
@@ -313,6 +356,7 @@ export function ReviewView({
           setSessionDone((n) => n + 1);
           setRevealed(false);
           setSpellResult(null);
+          setQuizResult(null);
         } else {
           const insertAt = Math.min(3, rest.length);
           setUndoStack((prev) => [
@@ -333,6 +377,7 @@ export function ReviewView({
           }
           setRevealed(false);
           setSpellResult(null);
+          setQuizResult(null);
         }
         return;
       }
@@ -347,11 +392,16 @@ export function ReviewView({
           settings.masteryThresholdDays
         );
 
+        const totalSecNow = Math.floor((elapsedMs + addedMs) / 1000);
+        const deltaSec = Math.max(0, totalSecNow - loggedSecRef.current);
+        loggedSecRef.current = totalSecNow;
+
         const logDelta: Partial<Omit<DailyLog, 'date'>> = {
           reviewed: 1,
           forgot: rating === 'forgot' ? 1 : 0,
           fuzzy: rating === 'fuzzy' ? 1 : 0,
           known: rating === 'known' ? 1 : 0,
+          ...(deltaSec > 0 ? { studySeconds: deltaSec } : {}),
         };
 
         await onCommitCard(updatedCard, logDelta);
@@ -380,14 +430,17 @@ export function ReviewView({
         }
         setRevealed(false);
         setSpellResult(null);
+        setQuizResult(null);
       } finally {
         setBusy(false);
       }
     },
     [
       activeQueue,
+      bumpElapsed,
       busy,
       currentCard,
+      elapsedMs,
       isHardReinforceOnly,
       isRetryPass,
       missedWordIds,
@@ -423,6 +476,7 @@ export function ReviewView({
       }
       setRevealed(false);
       setSpellResult(null);
+      setQuizResult(null);
     } finally {
       setBusy(false);
     }
@@ -433,6 +487,10 @@ export function ReviewView({
       if (!currentCard || busy || exitingRef.current) return;
       exitingRef.current = true;
       triggerHaptic(rating === 'known' ? 'success' : 'warning');
+      playSoundFx(
+        rating === 'known' ? 'good' : rating === 'forgot' ? 'again' : 'fuzzy',
+        settings.soundEffects
+      );
       setExitAnim(rating === 'known' ? 'good' : rating === 'forgot' ? 'again' : 'fuzzy');
       window.setTimeout(() => {
         setExitAnim(null);
@@ -440,7 +498,7 @@ export function ReviewView({
         void handleRating(rating);
       }, 150);
     },
-    [busy, currentCard, handleRating]
+    [busy, currentCard, handleRating, settings.soundEffects]
   );
 
   const swipe = useSwipeCard({
@@ -473,8 +531,13 @@ export function ReviewView({
       }
 
       if (!revealed) {
-        if (settings.studyMode !== 'spell' && (e.code === 'Space' || e.key === 'Enter')) {
+        if (
+          settings.studyMode !== 'spell' &&
+          settings.studyMode !== 'quiz' &&
+          (e.code === 'Space' || e.key === 'Enter')
+        ) {
           e.preventDefault();
+          playSoundFx('flip', settings.soundEffects);
           setRevealed(true);
         }
         return;
@@ -499,6 +562,7 @@ export function ReviewView({
     handleUndo,
     modalOpen,
     revealed,
+    settings.soundEffects,
     settings.speechLang,
     settings.speechRate,
     settings.studyMode,
@@ -529,50 +593,68 @@ export function ReviewView({
 
   const studyMode = settings.studyMode;
   const showWordOnFront = revealed || studyMode === 'en-to-zh';
+  const hideStickyUnrevealed = !revealed && (studyMode === 'spell' || studyMode === 'quiz');
 
   return (
-    <div className="study-wrap">
+    <div className={`study-wrap ${zenMode ? 'zen-mode' : ''}`}>
       <div className="row-between" style={{ flexWrap: 'wrap' }}>
-        <div className="segmented" role="tablist" aria-label="复习范围">
-          {activeBook && (
+        {!zenMode ? (
+          <div className="segmented" role="tablist" aria-label="复习范围">
+            {activeBook && (
+              <button
+                type="button"
+                className={scope === 'book' ? 'active' : ''}
+                onClick={() => setScope('book')}
+              >
+                当前词书 ({bookDueWords.length})
+              </button>
+            )}
             <button
               type="button"
-              className={scope === 'book' ? 'active' : ''}
-              onClick={() => setScope('book')}
+              className={scope === 'all' ? 'active' : ''}
+              onClick={() => setScope('all')}
             >
-              当前词书 ({bookDueWords.length})
+              全部到期 ({allDueWords.length})
             </button>
-          )}
+            <button
+              type="button"
+              className={scope === 'hard' ? 'active' : ''}
+              onClick={() => setScope('hard')}
+            >
+              <Star size={12} style={{ marginRight: 3, verticalAlign: '-1px' }} />
+              难词 ({hardWords.length})
+            </button>
+          </div>
+        ) : (
+          <span className="pill pill-review">专注复习模式</span>
+        )}
+
+        <div className="row-wrap">
           <button
             type="button"
-            className={scope === 'all' ? 'active' : ''}
-            onClick={() => setScope('all')}
+            className="btn btn-sm btn-subtle"
+            onClick={() => setZenMode((v) => !v)}
+            title={zenMode ? '退出专注模式' : '开启专注模式'}
           >
-            全部到期 ({allDueWords.length})
+            {zenMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            <span>{zenMode ? '退出专注' : '专注'}</span>
           </button>
           <button
             type="button"
-            className={scope === 'hard' ? 'active' : ''}
-            onClick={() => setScope('hard')}
+            className="btn btn-sm btn-subtle"
+            disabled={undoStack.length === 0 || busy}
+            onClick={() => void handleUndo()}
+            title="撤销上一词 (Z)"
           >
-            <Star size={12} style={{ marginRight: 3, verticalAlign: '-1px' }} />
-            难词 ({hardWords.length})
+            <Undo2 size={15} />
+            撤销
           </button>
         </div>
-
-        <button
-          type="button"
-          className="btn btn-sm btn-subtle"
-          disabled={undoStack.length === 0 || busy}
-          onClick={() => void handleUndo()}
-          title="撤销上一词 (Z)"
-        >
-          <Undo2 size={15} />
-          撤销
-        </button>
       </div>
 
-      <StudyModeSwitcher value={studyMode} onChange={onChangeStudyMode} />
+      {!zenMode && (
+        <StudyModeSwitcher value={studyMode} onChange={onChangeStudyMode} />
+      )}
 
       {currentCard ? (
         <>
@@ -591,7 +673,9 @@ export function ReviewView({
               key={`${currentCard.id}-${isRetryPass ? 'retry' : 'first'}`}
               {...swipe.bind}
               className={`flashcard card-enter ${
-                !revealed && studyMode !== 'spell' ? 'tap-reveal' : ''
+                !revealed && studyMode !== 'spell' && studyMode !== 'quiz'
+                  ? 'tap-reveal'
+                  : ''
               } ${exitAnim ? `card-exit-${exitAnim}` : ''}`}
               style={
                 swipe.dragX !== 0
@@ -604,8 +688,15 @@ export function ReviewView({
                   : undefined
               }
               onClick={() => {
-                if (!revealed && studyMode !== 'spell' && !swipe.isDragging) {
+                if (
+                  !revealed &&
+                  studyMode !== 'spell' &&
+                  studyMode !== 'quiz' &&
+                  !swipe.isDragging &&
+                  !swipe.wasJustSwiped()
+                ) {
                   triggerHaptic('light');
+                  playSoundFx('flip', settings.soundEffects);
                   bumpElapsed();
                   setRevealed(true);
                 }
@@ -627,100 +718,132 @@ export function ReviewView({
                   忘记
                 </div>
               )}
-            <div className="row-between">
-              {isRetryPass ? (
-                <span className="pill pill-warn">本轮重背巩固</span>
-              ) : isHardReinforceOnly ? (
-                <span className="pill pill-warn">难词专项强化 · 不改原定间隔</span>
-              ) : (
-                <span className="pill pill-review">
-                  当前间隔 {Math.max(1, currentCard.intervalDays)} 天 · 记牢 {currentCard.reps} 次
+
+              <div className="row-between">
+                {isRetryPass ? (
+                  <span className="pill pill-warn">本轮重背巩固</span>
+                ) : isHardReinforceOnly ? (
+                  <span className="pill pill-warn">难词专项强化 · 不改原定间隔</span>
+                ) : (
+                  <span className="pill pill-review">
+                    当前间隔 {Math.max(1, currentCard.intervalDays)} 天 · 记牢 {currentCard.reps} 次
+                  </span>
+                )}
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  倍率 ×{settings.intervalMultiplier}
                 </span>
+              </div>
+
+              {!zenMode && (
+                <CardMetaBar
+                  card={currentCard}
+                  onUpdateWord={onUpdateWord}
+                  onEditCard={() => onEditWord(currentCard)}
+                />
               )}
-              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                倍率 ×{settings.intervalMultiplier}
-              </span>
-            </div>
 
-            <CardMetaBar card={currentCard} onUpdateWord={onUpdateWord} />
-
-            {showWordOnFront ? (
-              <div className="word-head">
-                <h2 className="word-text">{currentCard.word}</h2>
-                <PronunciationRow
+              {showWordOnFront ? (
+                <div className="word-head">
+                  <h2 className="word-text">{currentCard.word}</h2>
+                  <PronunciationRow
+                    card={currentCard}
+                    speechLang={settings.speechLang}
+                    speechRate={settings.speechRate}
+                  />
+                </div>
+              ) : studyMode === 'quiz' ? (
+                <QuizPrompt
                   card={currentCard}
+                  choices={quizChoices}
                   speechLang={settings.speechLang}
                   speechRate={settings.speechRate}
-                />
-              </div>
-            ) : studyMode === 'listen' ? (
-              <div className="listen-hero" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className="listen-play-btn"
-                  onClick={() => {
-                    const firstText =
-                      currentCard.pronunciations[0]?.speakText || currentCard.word;
-                    speakWord(firstText, settings.speechLang, settings.speechRate);
+                  soundEffects={settings.soundEffects}
+                  modalOpen={modalOpen}
+                  onAnswered={(res) => {
+                    bumpElapsed();
+                    setQuizResult(res);
+                    setRevealed(true);
                   }}
-                >
-                  <Headphones size={28} />
-                </button>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>听发音回忆单词与词义</div>
-                <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  点击上方喇叭播放发音，想好后点下方查看详情
-                </div>
-              </div>
-            ) : studyMode === 'zh-to-en' ? (
-              <div className="word-head">
-                <div className="meaning-text">{currentCard.meaning}</div>
-                {currentCard.englishMeaning && (
-                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>
-                    {currentCard.englishMeaning}
+                  onSkip={() => {
+                    bumpElapsed();
+                    playSoundFx('flip', settings.soundEffects);
+                    setRevealed(true);
+                  }}
+                />
+              ) : studyMode === 'listen' ? (
+                <div className="listen-hero" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="listen-play-btn"
+                    onClick={() => {
+                      const firstText =
+                        currentCard.pronunciations[0]?.speakText || currentCard.word;
+                      speakWord(firstText, settings.speechLang, settings.speechRate);
+                    }}
+                  >
+                    <Headphones size={28} />
+                  </button>
+                  <div style={{ fontWeight: 700, fontSize: 15 }}>听发音回忆单词与词义</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    点击上方喇叭播放发音，想好后点下方查看详情
                   </div>
-                )}
-                <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  请先在脑中拼出对应英文单词，再点击查看详情
                 </div>
-              </div>
-            ) : (
-              <SpellingPrompt
-                card={currentCard}
-                speechLang={settings.speechLang}
-                speechRate={settings.speechRate}
-                onChecked={(res) => {
-                  bumpElapsed();
-                  setSpellResult(res);
-                  setRevealed(true);
-                }}
-                onSkip={() => {
-                  bumpElapsed();
-                  setRevealed(true);
-                }}
-              />
-            )}
-
-            {revealed && (
-              <div className="reveal-box" onClick={(e) => e.stopPropagation()}>
-                {spellResult && (
-                  <SpellingResultBanner targetWord={currentCard.word} result={spellResult} />
-                )}
-                <WordDetails
+              ) : studyMode === 'zh-to-en' ? (
+                <div className="word-head">
+                  <div className="meaning-text">{currentCard.meaning}</div>
+                  {currentCard.englishMeaning && (
+                    <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                      {currentCard.englishMeaning}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    请先在脑中拼出对应英文单词，再点击查看详情
+                  </div>
+                </div>
+              ) : (
+                <SpellingPrompt
                   card={currentCard}
                   speechLang={settings.speechLang}
                   speechRate={settings.speechRate}
-                  showChineseFirst={settings.showChineseFirst}
+                  soundEffects={settings.soundEffects}
+                  onChecked={(res) => {
+                    bumpElapsed();
+                    setSpellResult(res);
+                    setRevealed(true);
+                  }}
+                  onSkip={() => {
+                    bumpElapsed();
+                    playSoundFx('flip', settings.soundEffects);
+                    setRevealed(true);
+                  }}
                 />
-              </div>
-            )}
+              )}
 
-            {!revealed && studyMode !== 'spell' && (
-              <div className="tap-hint">轻触卡片空白处或下方按钮显示答案</div>
-            )}
+              {revealed && (
+                <div className="reveal-box" onClick={(e) => e.stopPropagation()}>
+                  {spellResult && (
+                    <SpellingResultBanner targetWord={currentCard.word} result={spellResult} />
+                  )}
+                  {quizResult && <QuizResultBanner result={quizResult} />}
+                  <WordDetails
+                    card={currentCard}
+                    speechLang={settings.speechLang}
+                    speechRate={settings.speechRate}
+                    showChineseFirst={settings.showChineseFirst}
+                    hideExampleZhByDefault={settings.hideExampleZhByDefault}
+                    libraryWords={libraryWords}
+                    onLookupWord={onLookupWord}
+                  />
+                </div>
+              )}
+
+              {!revealed && studyMode !== 'spell' && studyMode !== 'quiz' && (
+                <div className="tap-hint">轻触卡片空白处或下方按钮显示答案</div>
+              )}
             </article>
           </div>
 
-          {(revealed || studyMode !== 'spell') && (
+          {!hideStickyUnrevealed && (
             <div className="study-sticky-bar">
               {!revealed ? (
                 <button
@@ -729,6 +852,7 @@ export function ReviewView({
                   style={{ width: '100%', minHeight: 48 }}
                   onClick={() => {
                     triggerHaptic('light');
+                    playSoundFx('flip', settings.soundEffects);
                     bumpElapsed();
                     setRevealed(true);
                   }}
@@ -785,9 +909,11 @@ export function ReviewView({
             </div>
           )}
 
-          <div className="kbd-hint">
-            快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · R 发音 · Z 撤销
-          </div>
+          {!zenMode && (
+            <div className="kbd-hint">
+              快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · A-D 四选一 · R 发音 · Z 撤销
+            </div>
+          )}
         </>
       ) : (
         <div className="card empty-state" style={{ position: 'relative', overflow: 'hidden' }}>
@@ -843,7 +969,9 @@ export function ReviewView({
                     setSessionTotal(batch.length);
                     setSessionDone(0);
                     setElapsedMs(0);
+                    loggedSecRef.current = 0;
                     lastTickRef.current = Date.now();
+                    celebratedRef.current = false;
                   }}
                 >
                   <RotateCw size={16} />
@@ -862,7 +990,9 @@ export function ReviewView({
                       setSessionTotal(batch.length);
                       setSessionDone(0);
                       setElapsedMs(0);
+                      loggedSecRef.current = 0;
                       lastTickRef.current = Date.now();
+                      celebratedRef.current = false;
                     }}
                   >
                     全部刷完 ({scopedWords.length})

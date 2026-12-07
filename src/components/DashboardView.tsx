@@ -1,22 +1,29 @@
+import { useState } from 'react';
 import {
   Award,
   BookOpen,
   Calendar,
+  Clock,
   Download,
   Flame,
   GraduationCap,
+  Headphones,
   Plus,
   RotateCw,
   ShieldAlert,
   Star,
   Target,
   TrendingUp,
+  Trophy,
 } from 'lucide-react';
 import {
+  computeAchievements,
   computeActivityHeatmap,
+  computeEstimatedFinishDays,
   computeReviewAccuracy,
   computeReviewForecast,
   computeStreak,
+  computeTotalStudySeconds,
   getIntervalSequencePreview,
   isDueForReview,
   isHardWord,
@@ -34,6 +41,15 @@ function getGreeting(): string {
   return '晚上好';
 }
 
+function formatStudyMinutes(seconds: number): string {
+  if (seconds <= 0) return '0 分钟';
+  const mins = Math.max(1, Math.round(seconds / 60));
+  if (mins < 60) return `${mins} 分钟`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+}
+
 interface DashboardViewProps {
   books: WordBook[];
   words: WordCard[];
@@ -43,6 +59,7 @@ interface DashboardViewProps {
   onSelectBook: (bookId: string) => void;
   onNavigate: (tab: TabId) => void;
   onStartHardReview: () => void;
+  onOpenAudio: () => void;
   onExportBackup: () => Promise<void>;
   onOpenImport: () => void;
 }
@@ -56,21 +73,26 @@ export function DashboardView({
   onSelectBook,
   onNavigate,
   onStartHardReview,
+  onOpenAudio,
   onExportBackup,
   onOpenImport,
 }: DashboardViewProps) {
+  const [selectedHeatDate, setSelectedHeatDate] = useState<string>(todayKey);
+
   const activeBook = books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
   const activeBookWords = activeBook
     ? words.filter((w) => w.bookId === activeBook.id)
     : [];
 
-  const todayLog = dailyLogs.find((l) => l.date === todayKey) ?? {
+  const logByDate = new Map(dailyLogs.map((l) => [l.date, l]));
+  const todayLog = logByDate.get(todayKey) ?? {
     date: todayKey,
     newLearned: 0,
     reviewed: 0,
     forgot: 0,
     fuzzy: 0,
     known: 0,
+    studySeconds: 0,
   };
 
   const unseenInBook = activeBookWords.filter((w) => w.status === 'new').length;
@@ -106,12 +128,24 @@ export function DashboardView({
   const hardWordsCount = words.filter(isHardWord).length;
   const accuracy = computeReviewAccuracy(dailyLogs, todayKey, 7);
   const heatmap = computeActivityHeatmap(dailyLogs, todayKey, 30);
+  const estFinishDays = computeEstimatedFinishDays(unseenInBook, settings.dailyNewLimit);
+  const totalStudySec = computeTotalStudySeconds(dailyLogs);
+  const achievements = computeAchievements(words, dailyLogs, books, todayKey);
+  const unlockedCount = achievements.filter((a) => a.unlocked).length;
+
+  const selectedHeatCell =
+    heatmap.find((c) => c.date === selectedHeatDate) ?? heatmap[heatmap.length - 1];
+  const selectedHeatLog = selectedHeatCell ? logByDate.get(selectedHeatCell.date) : undefined;
 
   const learnedTotalCount = words.filter((w) => w.status !== 'new').length;
   const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
   const needsBackupReminder =
     (settings.lastBackupAt === null && learnedTotalCount >= 10) ||
     (settings.lastBackupAt !== null && Date.now() - settings.lastBackupAt > sevenDaysMs);
+
+  const bookTotal = activeBookWords.length;
+  const masteredPct = bookTotal > 0 ? Math.round((masteredInBook / bookTotal) * 100) : 0;
+  const learningPct = bookTotal > 0 ? Math.round((learningInBook / bookTotal) * 100) : 0;
 
   return (
     <div className="stack-lg">
@@ -120,6 +154,9 @@ export function DashboardView({
           <h1 className="page-title">{getGreeting()}，今日学习台</h1>
           <p className="page-subtitle">
             本地离线运行 · 间隔倍率 ×{settings.intervalMultiplier}
+            {(todayLog.studySeconds ?? 0) > 0
+              ? ` · 今日已专注 ${formatStudyMinutes(todayLog.studySeconds ?? 0)}`
+              : ''}
           </p>
         </div>
 
@@ -127,7 +164,7 @@ export function DashboardView({
           {books.length > 0 && (
             <select
               className="select"
-              style={{ width: 'auto', minWidth: 180 }}
+              style={{ width: 'auto', minWidth: 170 }}
               value={activeBook?.id ?? ''}
               onChange={(e) => onSelectBook(e.target.value)}
               aria-label="切换当前词书"
@@ -139,6 +176,10 @@ export function DashboardView({
               ))}
             </select>
           )}
+          <button type="button" className="btn btn-subtle" onClick={onOpenAudio}>
+            <Headphones size={16} />
+            磨耳朵
+          </button>
           <button type="button" className="btn btn-subtle" onClick={onOpenImport}>
             <Plus size={16} />
             导入词书
@@ -172,12 +213,17 @@ export function DashboardView({
           <BookOpen size={40} color="var(--learn)" />
           <div style={{ fontSize: 18, fontWeight: 700 }}>还没有词书</div>
           <div style={{ color: 'var(--muted)', maxWidth: 420, fontSize: 14 }}>
-            支持导入本地 TXT、CSV、TSV 或 JSON 词书文件，纯本地存储，导入后随时离线背诵。
+            支持导入本地 TXT、CSV、TSV 或 JSON 词书文件，或在「词书」页一键安装内置离线词库。
           </div>
-          <button type="button" className="btn btn-learn" onClick={onOpenImport}>
-            <Plus size={16} />
-            立即导入词书
-          </button>
+          <div className="row-wrap">
+            <button type="button" className="btn btn-learn" onClick={onOpenImport}>
+              <Plus size={16} />
+              立即导入词书
+            </button>
+            <button type="button" className="btn btn-subtle" onClick={() => onNavigate('books')}>
+              查看内置词书库
+            </button>
+          </div>
         </div>
       ) : (
         <>
@@ -206,6 +252,7 @@ export function DashboardView({
                     <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>
                       今日已学 <strong style={{ color: 'var(--text)' }}>{todayLog.newLearned}</strong> /{' '}
                       {settings.dailyNewLimit}
+                      {estFinishDays !== null ? ` · 约 ${estFinishDays} 天学完本书` : ' · 本书新词已清空'}
                     </div>
                   </div>
                   <ProgressRing
@@ -302,16 +349,18 @@ export function DashboardView({
             </div>
             <div className="stat-tile">
               <div className="stat-tile-head">
-                <span className="stat-label">当前词书总词数</span>
+                <span className="stat-label">累计学习时长</span>
                 <span className="stat-icon-badge learn">
-                  <BookOpen size={14} />
+                  <Clock size={14} />
                 </span>
               </div>
-              <div className="stat-value">{activeBookWords.length}</div>
+              <div className="stat-value" style={{ fontSize: 20 }}>
+                {formatStudyMinutes(totalStudySec)}
+              </div>
             </div>
             <div className="stat-tile">
               <div className="stat-tile-head">
-                <span className="stat-label">复习记忆中</span>
+                <span className="stat-label">当前词书记忆中</span>
                 <span className="stat-icon-badge review">
                   <RotateCw size={14} />
                 </span>
@@ -332,6 +381,36 @@ export function DashboardView({
               </div>
             </div>
           </section>
+
+          {/* Active Book Distribution Bar */}
+          {bookTotal > 0 && (
+            <section className="card stack-sm" style={{ padding: '14px 18px' }}>
+              <div className="row-between" style={{ flexWrap: 'wrap' }}>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>
+                  当前词书掌握全景 · {activeBook?.name}
+                </div>
+                <div className="row-wrap" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  <span style={{ color: 'var(--ok)', fontWeight: 600 }}>
+                    已掌握 {masteredInBook} ({masteredPct}%)
+                  </span>
+                  <span>·</span>
+                  <span style={{ color: 'var(--review)', fontWeight: 600 }}>
+                    复习中 {learningInBook} ({learningPct}%)
+                  </span>
+                  <span>·</span>
+                  <span>未学 {unseenInBook}</span>
+                </div>
+              </div>
+              <div className="book-progress-bar" style={{ height: 9 }}>
+                {masteredPct > 0 && (
+                  <div className="book-progress-seg mastered" style={{ width: `${masteredPct}%` }} />
+                )}
+                {learningPct > 0 && (
+                  <div className="book-progress-seg learning" style={{ width: `${learningPct}%` }} />
+                )}
+              </div>
+            </section>
+          )}
 
           {hardWordsCount > 0 && (
             <section className="card row-between" style={{ padding: '14px 18px', flexWrap: 'wrap' }}>
@@ -387,7 +466,8 @@ export function DashboardView({
               })}
             </div>
           </section>
-          {/* 7-day accuracy & 30-day heatmap */}
+
+          {/* 7-day accuracy & interactive 30-day heatmap */}
           <section className="analytics-grid">
             <div className="card stack-sm">
               <div className="row-between">
@@ -450,7 +530,7 @@ export function DashboardView({
               <div className="row-between">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                   <Calendar size={18} color="var(--learn)" />
-                  <span>近 30 天学习打卡热力图</span>
+                  <span>近 30 天打卡热力图</span>
                 </div>
                 <div className="heatmap-legend" aria-hidden="true">
                   <span>少</span>
@@ -465,15 +545,57 @@ export function DashboardView({
 
               <div className="heatmap-grid">
                 {heatmap.map((cell) => (
-                  <div
+                  <button
                     key={cell.date}
+                    type="button"
                     className={`heatmap-cell level-${cell.level} ${
                       cell.date === todayKey ? 'today' : ''
-                    }`}
+                    } ${cell.date === selectedHeatCell?.date ? 'selected' : ''}`}
                     title={`${cell.date}：新学 ${cell.newLearned} 词，复习 ${cell.reviewed} 次`}
+                    aria-label={`${cell.date} 新学 ${cell.newLearned} 词 复习 ${cell.reviewed} 次`}
+                    onClick={() => setSelectedHeatDate(cell.date)}
                   />
                 ))}
               </div>
+
+              {selectedHeatCell && (
+                <div className="heatmap-detail-bar">
+                  <strong>{selectedHeatCell.date}</strong>
+                  <span>
+                    新学 {selectedHeatCell.newLearned} 词 · 复习 {selectedHeatCell.reviewed} 次
+                    {(selectedHeatLog?.studySeconds ?? 0) > 0
+                      ? ` · 用时 ${formatStudyMinutes(selectedHeatLog?.studySeconds ?? 0)}`
+                      : ''}
+                  </span>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Offline Achievements */}
+          <section className="card stack-sm">
+            <div className="row-between">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                <Trophy size={18} color="var(--warn)" />
+                <span>学习里程碑</span>
+              </div>
+              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                已解锁 {unlockedCount} / {achievements.length}
+              </span>
+            </div>
+            <div className="achievement-grid">
+              {achievements.map((badge) => (
+                <div
+                  key={badge.id}
+                  className={`achievement-card ${badge.unlocked ? 'unlocked' : ''}`}
+                >
+                  <div className="row-between">
+                    <span className="achievement-title">{badge.title}</span>
+                    <span className="achievement-prog">{badge.progressText}</span>
+                  </div>
+                  <div className="achievement-desc">{badge.description}</div>
+                </div>
+              ))}
             </div>
           </section>
         </>

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { BUILT_IN_BOOK_PACKS } from '../data/builtInBooks';
+import { normalizeWordCard } from '../types/models';
 import {
+  exportWordsToCsv,
   generateSampleCsv,
   generateSampleJson,
   parseWordbookContent,
@@ -125,5 +128,48 @@ describe('Wordbook parser', () => {
       { word: 'catalyze', pos: 'v.', meaning: '催化' },
     ]);
     expect(res.entries[0].synonyms).toEqual([{ word: 'spark', meaning: '火花' }]);
+  });
+
+  it('round-trips WordCards through exportWordsToCsv and validates built-in offline packs', () => {
+    const sampleCard = normalizeWordCard({
+      id: 'w-csv',
+      bookId: 'b-1',
+      word: 'record',
+      meaning: 'n. 记录；v. 录制',
+      pronunciations: [
+        { pos: 'n.', phonetic: '/ˈrekɔːd/' },
+        { pos: 'v.', phonetic: '/rɪˈkɔːd/' },
+      ],
+      englishMeaning: 'a written account, or to store audio',
+      examples: [{ en: 'Keep a record, please.', zh: '请做记录。' }],
+      wordForms: [{ label: '过去式', form: 'recorded' }],
+      collocations: [{ phrase: 'break a record', meaning: '打破纪录' }],
+      derivatives: [{ word: 'recorder', pos: 'n.', meaning: '录音机' }],
+      synonyms: [{ word: 'log', pos: 'n.', meaning: '日志' }],
+      note: '注意名动重音不同',
+      starred: true,
+    });
+
+    const csv = exportWordsToCsv([sampleCard]);
+    const parsed = parseWordbookContent(csv, { fileName: 'export.csv' });
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0].word).toBe('record');
+    expect(parsed.entries[0].pronunciations).toHaveLength(2);
+    expect(parsed.entries[0].examples[0].zh).toBe('请做记录。');
+    expect(parsed.entries[0].collocations[0]).toEqual({
+      phrase: 'break a record',
+      meaning: '打破纪录',
+    });
+
+    expect(BUILT_IN_BOOK_PACKS.length).toBeGreaterThanOrEqual(4);
+    for (const pack of BUILT_IN_BOOK_PACKS) {
+      expect(pack.items.length).toBeGreaterThanOrEqual(25);
+      for (const item of pack.items) {
+        expect(item.word.trim().length).toBeGreaterThan(0);
+        expect(item.meaning.trim().length).toBeGreaterThan(0);
+        expect(item.pronunciations.length).toBeGreaterThan(0);
+        expect(item.examples.length).toBeGreaterThan(0);
+      }
+    }
   });
 });

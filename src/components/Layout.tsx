@@ -2,8 +2,10 @@ import type { ReactNode } from 'react';
 import {
   BookOpen,
   GraduationCap,
+  Headphones,
   Home,
   RotateCw,
+  Search,
   Settings,
 } from 'lucide-react';
 import { triggerHaptic } from '../utils/haptics';
@@ -16,6 +18,8 @@ interface LayoutProps {
   learnBadge: number;
   reviewBadge: number;
   activeBookName: string;
+  onOpenSearch: () => void;
+  onOpenAudio: () => void;
   children: ReactNode;
 }
 
@@ -33,6 +37,8 @@ export function Layout({
   learnBadge,
   reviewBadge,
   activeBookName,
+  onOpenSearch,
+  onOpenAudio,
   children,
 }: LayoutProps) {
   const navItems: NavItem[] = [
@@ -53,6 +59,19 @@ export function Layout({
             <div className="brand-sub">纯离线 · 多端自适应</div>
           </div>
         </div>
+
+        <button
+          type="button"
+          className="sidebar-search-btn"
+          onClick={onOpenSearch}
+          title="全局离线查词 (Ctrl+K)"
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Search size={15} />
+            <span>全局查词</span>
+          </span>
+          <kbd className="kbd-key">Ctrl K</kbd>
+        </button>
 
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -79,6 +98,18 @@ export function Layout({
           );
         })}
 
+        <button
+          type="button"
+          className="side-nav-btn"
+          onClick={onOpenAudio}
+          style={{ marginTop: 6 }}
+        >
+          <span className="side-nav-left">
+            <Headphones size={18} />
+            <span>磨耳朵电台</span>
+          </span>
+        </button>
+
         <div className="sidebar-footer">
           <div style={{ fontWeight: 700, color: 'var(--text)', marginBottom: 4 }}>
             当前词书
@@ -94,6 +125,41 @@ export function Layout({
 
       <main className="main-area">
         <div className="main-container">
+          <div className="mobile-top-bar">
+            <div className="mobile-top-brand">
+              <span className="mobile-brand-mark">×1.5</span>
+              <span className="mobile-brand-name">倍增词典</span>
+            </div>
+            <div className="row-wrap" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="mobile-top-icon-btn"
+                onClick={() => {
+                  triggerHaptic('light');
+                  onOpenSearch();
+                }}
+                aria-label="全局离线查词"
+                title="全局查词"
+              >
+                <Search size={16} />
+                <span>查词</span>
+              </button>
+              <button
+                type="button"
+                className="mobile-top-icon-btn"
+                onClick={() => {
+                  triggerHaptic('light');
+                  onOpenAudio();
+                }}
+                aria-label="随身磨耳朵电台"
+                title="磨耳朵电台"
+              >
+                <Headphones size={16} />
+                <span>听词</span>
+              </button>
+            </div>
+          </div>
+
           <div key={activeTab} className="view-transition">
             {children}
           </div>

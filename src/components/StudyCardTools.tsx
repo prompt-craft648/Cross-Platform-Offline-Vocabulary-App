@@ -1,19 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Edit3,
   Eye,
+  Lightbulb,
   RotateCw,
   Star,
   StickyNote,
   Volume2,
   XCircle,
 } from 'lucide-react';
+import { computeSpellingDiff } from '../core/srs';
 import type { StudyMode, WordCard } from '../types/models';
 import { triggerHaptic } from '../utils/haptics';
+import { playSoundFx } from '../utils/soundFx';
 import { speakWord } from '../utils/speech';
+import { PronunciationRow } from './WordDetails';
 
 const STUDY_MODE_OPTIONS: Array<{ value: StudyMode; label: string }> = [
   { value: 'en-to-zh', label: '看词想义' },
+  { value: 'quiz', label: '四选一' },
   { value: 'listen', label: '听音辨词' },
   { value: 'zh-to-en', label: '看义想词' },
   { value: 'spell', label: '拼写默写' },
@@ -45,9 +51,11 @@ export function StudyModeSwitcher({
 export function CardMetaBar({
   card,
   onUpdateWord,
+  onEditCard,
 }: {
   card: WordCard;
   onUpdateWord: (updated: WordCard) => Promise<void>;
+  onEditCard?: () => void;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(card.note);
@@ -105,6 +113,18 @@ export function CardMetaBar({
           <StickyNote size={14} />
           <span>{card.note ? '编辑助记笔记' : '记笔记'}</span>
         </button>
+
+        {onEditCard && (
+          <button
+            type="button"
+            className="meta-chip-btn"
+            onClick={onEditCard}
+            title="编辑词条释义与例句"
+          >
+            <Edit3 size={14} />
+            <span>编辑词条</span>
+          </button>
+        )}
       </div>
 
       {editingNote && (
@@ -144,26 +164,42 @@ export interface SpellingCheckResult {
   typed: string;
 }
 
+function buildProgressiveMask(word: string, level: number): string {
+  const clean = word.trim();
+  if (clean.length <= 2) return clean;
+  const revealFront = Math.min(clean.length - 1, level);
+  const chars = clean.split('').map((ch, idx) => {
+    if (ch === ' ' || ch === '-') return ch;
+    if (idx < revealFront || idx === clean.length - 1) return ch;
+    return '_';
+  });
+  return `${chars.join(' ')} (${clean.length} 字母)`;
+}
+
 export function SpellingPrompt({
   card,
   speechLang,
   speechRate,
+  soundEffects = true,
   onChecked,
   onSkip,
 }: {
   card: WordCard;
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
+  soundEffects?: boolean;
   onChecked: (result: SpellingCheckResult) => void;
   onSkip: () => void;
 }) {
   const [typed, setTyped] = useState('');
-  const [showHint, setShowHint] = useState(false);
+  const [hintLevel, setHintLevel] = useState(0);
+  const [showPhonetic, setShowPhonetic] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setTyped('');
-    setShowHint(false);
+    setHintLevel(0);
+    setShowPhonetic(false);
     const timer = window.setTimeout(() => {
       inputRef.current?.focus({ preventScroll: true });
     }, 50);
@@ -171,20 +207,19 @@ export function SpellingPrompt({
   }, [card.id]);
 
   const firstText = card.pronunciations[0]?.speakText || card.word;
-  const maskedHint =
-    card.word.length <= 2
-      ? card.word
-      : `${card.word[0]}${'_'.repeat(Math.max(1, card.word.length - 2))}${
-          card.word[card.word.length - 1]
-        } (${card.word.length} 字母)`;
+  const maxHintLevel = Math.max(1, Math.min(4, card.word.trim().length - 1));
+  const phoneticStr =
+    card.pronunciations.length > 0
+      ? card.pronunciations.map((p) => p.phonetic).join(' / ')
+      : card.phonetic;
 
   const submit = () => {
     const cleanTyped = typed.trim();
     const cleanTarget = card.word.trim();
-    onChecked({
-      correct: cleanTyped.toLowerCase() === cleanTarget.toLowerCase(),
-      typed: cleanTyped,
-    });
+    const correct = cleanTyped.toLowerCase() === cleanTarget.toLowerCase();
+    triggerHaptic(correct ? 'success' : 'warning');
+    playSoundFx(correct ? 'good' : 'again', soundEffects);
+    onChecked({ correct, typed: cleanTyped });
   };
 
   return (
@@ -201,6 +236,7 @@ export function SpellingPrompt({
           type="button"
           className="btn btn-sm btn-subtle"
           onClick={() => speakWord(firstText, speechLang, speechRate)}
+          title="朗读发音 (Alt+R)"
         >
           <Volume2 size={14} />
           听发音提示
@@ -208,12 +244,32 @@ export function SpellingPrompt({
         <button
           type="button"
           className="btn btn-sm btn-subtle"
-          onClick={() => setShowHint((v) => !v)}
+          onClick={() => setHintLevel((lvl) => (lvl >= maxHintLevel ? 0 : lvl + 1))}
         >
-          <Eye size={14} />
-          {showHint ? maskedHint : '首尾字母提示'}
+          <Lightbulb size={14} />
+          {hintLevel === 0
+            ? '字母提示'
+            : hintLevel < maxHintLevel
+            ? '再提示 1 字母'
+            : '隐藏提示'}
         </button>
+        {phoneticStr && (
+          <button
+            type="button"
+            className="btn btn-sm btn-subtle"
+            onClick={() => setShowPhonetic((v) => !v)}
+          >
+            <Eye size={14} />
+            {showPhonetic ? phoneticStr : '看音标'}
+          </button>
+        )}
       </div>
+
+      {hintLevel > 0 && (
+        <div className="spell-hint-pill">
+          {buildProgressiveMask(card.word, hintLevel)}
+        </div>
+      )}
 
       <div className="spell-input-row">
         <input
@@ -227,6 +283,11 @@ export function SpellingPrompt({
           value={typed}
           onChange={(e) => setTyped(e.target.value)}
           onKeyDown={(e) => {
+            if (e.altKey && (e.key === 'r' || e.key === 'R')) {
+              e.preventDefault();
+              speakWord(firstText, speechLang, speechRate);
+              return;
+            }
             if (e.key === 'Enter') {
               e.preventDefault();
               e.stopPropagation();
@@ -263,40 +324,155 @@ export function SpellingResultBanner({
     );
   }
 
-  const targetChars = targetWord.split('');
-  const typedChars = result.typed.split('');
+  const diffCells = computeSpellingDiff(targetWord, result.typed);
 
   return (
     <div className="spell-feedback err">
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
         <XCircle size={17} />
-        <span>拼写有偏差，对照看看：</span>
+        <span>拼写有偏差，智能逐字对照：</span>
       </div>
       <div className="spell-diff">
-        {targetChars.map((ch, idx) => {
-          const typedCh = typedChars[idx];
-          const match =
-            typedCh !== undefined && typedCh.toLowerCase() === ch.toLowerCase();
-          return (
-            <span
-              key={idx}
-              className={
-                match
-                  ? 'spell-char-ok'
-                  : typedCh === undefined
-                  ? 'spell-char-miss'
-                  : 'spell-char-err'
-              }
-            >
-              {ch}
-            </span>
-          );
-        })}
+        {diffCells.map((cell, idx) => (
+          <span
+            key={idx}
+            className={
+              cell.state === 'ok'
+                ? 'spell-char-ok'
+                : cell.state === 'miss'
+                ? 'spell-char-miss'
+                : 'spell-char-err'
+            }
+          >
+            {cell.char}
+          </span>
+        ))}
         {result.typed && (
           <span style={{ fontSize: 12, color: 'var(--muted)', marginLeft: 8 }}>
             （你输入了：{result.typed}）
           </span>
         )}
+      </div>
+    </div>
+  );
+}
+
+export interface QuizCheckResult {
+  correct: boolean;
+  chosenWord: string;
+  chosenMeaning: string;
+}
+
+const CHOICE_KEYS = ['A', 'B', 'C', 'D'];
+
+export function QuizPrompt({
+  card,
+  choices,
+  speechLang,
+  speechRate,
+  soundEffects = true,
+  modalOpen = false,
+  onAnswered,
+  onSkip,
+}: {
+  card: WordCard;
+  choices: WordCard[];
+  speechLang: 'en-US' | 'en-GB';
+  speechRate: number;
+  soundEffects?: boolean;
+  modalOpen?: boolean;
+  onAnswered: (result: QuizCheckResult) => void;
+  onSkip: () => void;
+}) {
+  const handlePick = (opt: WordCard) => {
+    const correct = opt.id === card.id;
+    triggerHaptic(correct ? 'success' : 'warning');
+    playSoundFx(correct ? 'good' : 'again', soundEffects);
+    onAnswered({
+      correct,
+      chosenWord: opt.word,
+      chosenMeaning: opt.meaning,
+    });
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (modalOpen) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const lower = e.key.toLowerCase();
+      let idx = -1;
+      if (lower === 'a' || lower === '1') idx = 0;
+      else if (lower === 'b' || lower === '2') idx = 1;
+      else if (lower === 'c' || lower === '3') idx = 2;
+      else if (lower === 'd' || lower === '4') idx = 3;
+      if (idx >= 0 && idx < choices.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        handlePick(choices[idx]);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [choices, modalOpen, card.id]);
+
+  return (
+    <div className="quiz-box" onClick={(e) => e.stopPropagation()}>
+      <div className="word-head">
+        <h2 className="word-text">{card.word}</h2>
+        <PronunciationRow
+          card={card}
+          speechLang={speechLang}
+          speechRate={speechRate}
+        />
+      </div>
+
+      {choices.length < 2 ? (
+        <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--muted)' }}>
+          当前词库词数少于 2 个，无法生成干扰项。
+        </div>
+      ) : (
+        <div className="quiz-options">
+          {choices.map((opt, idx) => (
+            <button
+              key={opt.id}
+              type="button"
+              className="quiz-option-btn"
+              onClick={() => handlePick(opt)}
+            >
+              <span className="quiz-option-key">{CHOICE_KEYS[idx] ?? idx + 1}</span>
+              <span className="quiz-option-text">{opt.meaning}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div style={{ display: 'flex', justifyContent: 'center', marginTop: 4 }}>
+        <button type="button" className="btn btn-sm btn-subtle" onClick={onSkip}>
+          不认识 · 直接看详情
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function QuizResultBanner({ result }: { result: QuizCheckResult }) {
+  if (result.correct) {
+    return (
+      <div className="spell-feedback ok">
+        <CheckCircle2 size={18} />
+        <span>选择正确！可直接确认「记住了 / 认识」</span>
+      </div>
+    );
+  }
+  return (
+    <div className="spell-feedback err">
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
+        <XCircle size={17} />
+        <span>选错了，建议点击「没记住 / 忘记」巩固</span>
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+        你选的是 <strong>{result.chosenWord}</strong>：{result.chosenMeaning}
       </div>
     </div>
   );

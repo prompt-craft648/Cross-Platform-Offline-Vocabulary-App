@@ -1,6 +1,7 @@
 import { useMemo, useState, type DragEvent } from 'react';
-import { Download, FileUp, Upload, X } from 'lucide-react';
+import { AlertTriangle, Download, FileUp, Upload, X } from 'lucide-react';
 import {
+  decodeTextFileSmart,
   generateSampleCsv,
   generateSampleJson,
   generateSampleTxt,
@@ -9,7 +10,8 @@ import {
   type DelimiterOption,
   type ParsedWordEntry,
 } from '../core/parser';
-import type { WordBook } from '../types/models';
+import { validateBackupPayload } from '../db/storage';
+import type { BackupPayload, WordBook, WordCard } from '../types/models';
 
 export interface ImportSubmitPayload {
   targetMode: 'new' | 'existing';
@@ -21,9 +23,11 @@ export interface ImportSubmitPayload {
 
 interface ImportModalProps {
   books: WordBook[];
+  words: WordCard[];
   defaultBookId: string | null;
   onClose: () => void;
   onImport: (payload: ImportSubmitPayload) => Promise<void>;
+  onRestoreBackupPayload?: (payload: BackupPayload) => Promise<void>;
 }
 
 function downloadTextFile(filename: string, content: string, mime: string) {
@@ -38,17 +42,17 @@ function downloadTextFile(filename: string, content: string, mime: string) {
 
 export function ImportModal({
   books,
+  words,
   defaultBookId,
   onClose,
   onImport,
+  onRestoreBackupPayload,
 }: ImportModalProps) {
   const [rawText, setRawText] = useState('');
   const [fileName, setFileName] = useState('');
   const [dragging, setDragging] = useState(false);
 
-  const [targetMode, setTargetMode] = useState<'new' | 'existing'>(
-    books.length > 0 ? 'new' : 'new'
-  );
+  const [targetMode, setTargetMode] = useState<'new' | 'existing'>('new');
   const [newBookName, setNewBookName] = useState('');
   const [existingBookId, setExistingBookId] = useState(
     defaultBookId ?? books[0]?.id ?? ''
@@ -68,18 +72,50 @@ export function ImportModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
+  // Detect if user accidentally dropped a full BackupPayload JSON
+  const detectedBackup = useMemo<BackupPayload | null>(() => {
+    const trimmed = rawText.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const obj = JSON.parse(trimmed) as unknown;
+      return validateBackupPayload(obj) ? obj : null;
+    } catch {
+      return null;
+    }
+  }, [rawText]);
+
   const parsed = useMemo(() => {
-    if (!rawText.trim()) return null;
+    if (!rawText.trim() || detectedBackup) return null;
     return parseWordbookContent(rawText, {
       fileName: fileName || undefined,
       delimiter,
       hasHeader: hasHeaderMode === 'auto' ? undefined : hasHeaderMode === 'yes',
       mapping: useCustomMapping ? mapping : undefined,
     });
-  }, [delimiter, fileName, hasHeaderMode, mapping, rawText, useCustomMapping]);
+  }, [delimiter, detectedBackup, fileName, hasHeaderMode, mapping, rawText, useCustomMapping]);
+
+  const duplicatePreview = useMemo(() => {
+    if (!parsed || targetMode !== 'existing' || !existingBookId) return null;
+    const existingSet = new Set(
+      words
+        .filter((w) => w.bookId === existingBookId)
+        .map((w) => w.word.toLowerCase())
+    );
+    let dup = 0;
+    const seenNew = new Set<string>();
+    for (const e of parsed.entries) {
+      const key = e.word.toLowerCase();
+      if (existingSet.has(key) || seenNew.has(key)) {
+        dup++;
+      } else {
+        seenNew.add(key);
+      }
+    }
+    return { fresh: parsed.entries.length - dup, duplicate: dup };
+  }, [existingBookId, parsed, targetMode, words]);
 
   const loadFile = async (file: File) => {
-    const text = await file.text();
+    const text = await decodeTextFileSmart(file);
     setFileName(file.name);
     setRawText(text);
     if (!newBookName.trim()) {
@@ -128,6 +164,26 @@ export function ImportModal({
     }
   };
 
+  const handleRestoreDetectedBackup = async () => {
+    if (!detectedBackup || !onRestoreBackupPayload) return;
+    if (
+      !window.confirm(
+        `检测到整库备份（含 ${detectedBackup.books.length} 本词书、${detectedBackup.words.length} 词）。恢复将覆盖当前设备数据，确定继续吗？`
+      )
+    ) {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onRestoreBackupPayload(detectedBackup);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '备份恢复失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const maxCols = useMemo(() => {
     if (!parsed || parsed.sampleRows.length === 0) return 4;
     return Math.max(2, ...parsed.sampleRows.map((r) => r.length));
@@ -148,7 +204,7 @@ export function ImportModal({
           <div>
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>导入本地词书</h2>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              支持 TXT、CSV、TSV、JSON，纯本地解析并存入 IndexedDB
+              支持 TXT、CSV、TSV、JSON，自动兼容 UTF-8 / GBK 中文编码，纯本地解析
             </div>
           </div>
           <button
@@ -226,6 +282,28 @@ export function ImportModal({
           </div>
         </div>
 
+        {detectedBackup && (
+          <div className="backup-reminder-banner">
+            <div className="row-wrap" style={{ gap: 8 }}>
+              <AlertTriangle size={18} color="var(--warn)" />
+              <span style={{ fontSize: 13 }}>
+                检测到这是一个「倍增词典」整库备份文件（含 {detectedBackup.books.length} 本词书、
+                {detectedBackup.words.length} 词与学习记录）。
+              </span>
+            </div>
+            {onRestoreBackupPayload && (
+              <button
+                type="button"
+                className="btn btn-sm btn-learn"
+                disabled={submitting}
+                onClick={() => void handleRestoreDetectedBackup()}
+              >
+                直接恢复此备份
+              </button>
+            )}
+          </div>
+        )}
+
         <div>
           <label className="field-label" htmlFor="import-paste">
             或直接粘贴词表内容（每行一个单词）
@@ -300,7 +378,7 @@ export function ImportModal({
         </div>
 
         {/* Delimited format options */}
-        {(!parsed || parsed.detectedFormat === 'delimited') && (
+        {(!parsed || parsed.detectedFormat === 'delimited') && !detectedBackup && (
           <div className="card" style={{ padding: 14, background: 'var(--surface-subtle)' }}>
             <div className="form-grid-2">
               <div>
@@ -409,7 +487,7 @@ export function ImportModal({
         {/* Live Preview */}
         {parsed && (
           <div className="stack-sm">
-            <div className="row-between">
+            <div className="row-between" style={{ flexWrap: 'wrap' }}>
               <span style={{ fontSize: 13, fontWeight: 700 }}>
                 解析预览：共识别 <span style={{ color: 'var(--learn)' }}>{parsed.entries.length}</span> 个单词
                 {parsed.skippedCount > 0 && (
@@ -418,6 +496,12 @@ export function ImportModal({
                   </span>
                 )}
               </span>
+              {duplicatePreview && (
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  预计新增 <strong style={{ color: 'var(--learn)' }}>{duplicatePreview.fresh}</strong> 词 ·
+                  重复 <strong style={{ color: 'var(--warn)' }}>{duplicatePreview.duplicate}</strong> 词
+                </span>
+              )}
             </div>
 
             {parsed.entries.length > 0 && (

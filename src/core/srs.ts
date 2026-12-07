@@ -1,7 +1,10 @@
 import type {
   DailyLog,
+  LearnOrder,
   LearnSessionItem,
+  ReviewOrder,
   ReviewRating,
+  WordBook,
   WordCard,
 } from '../types/models';
 import { addLocalDays, formatShortDate } from '../utils/date';
@@ -360,4 +363,237 @@ export function computeReviewAccuracy(
   const total = known + fuzzy + forgot;
   const ratePct = total > 0 ? Math.round((known / total) * 100) : null;
   return { total, known, fuzzy, forgot, ratePct };
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * Order unseen words according to user preference.
+ */
+export function orderNewWords(words: WordCard[], order: LearnOrder): WordCard[] {
+  if (order === 'random') {
+    return shuffleArray(words);
+  }
+  if (order === 'short-first') {
+    return [...words].sort(
+      (a, b) => a.word.length - b.word.length || a.createdAt - b.createdAt
+    );
+  }
+  return [...words].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Order due review words according to user preference.
+ */
+export function orderDueWords(words: WordCard[], order: ReviewOrder): WordCard[] {
+  if (order === 'random') {
+    return shuffleArray(words);
+  }
+  if (order === 'hard-first') {
+    return [...words].sort(
+      (a, b) =>
+        Number(b.starred) - Number(a.starred) ||
+        b.lapses - a.lapses ||
+        a.intervalDays - b.intervalDays ||
+        (a.nextReviewDate ?? '').localeCompare(b.nextReviewDate ?? '')
+    );
+  }
+  return [...words].sort(
+    (a, b) =>
+      (a.nextReviewDate ?? '').localeCompare(b.nextReviewDate ?? '') ||
+      a.intervalDays - b.intervalDays
+  );
+}
+
+function extractPrimaryPos(meaning: string): string {
+  const m = meaning.trim().match(/^(n\.|v\.|vt\.|vi\.|adj\.|adv\.|prep\.|conj\.)/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * Generate smart multiple-choice options for a target word (prioritizing matching part-of-speech distractors).
+ */
+export function generateQuizChoices(
+  target: WordCard,
+  pool: WordCard[],
+  count: number = 4
+): WordCard[] {
+  const targetPos = extractPrimaryPos(target.meaning);
+  const seenWords = new Set<string>([target.word.toLowerCase()]);
+  const seenMeanings = new Set<string>([target.meaning.trim().toLowerCase()]);
+
+  const samePos: WordCard[] = [];
+  const otherPos: WordCard[] = [];
+
+  for (const w of pool) {
+    if (w.id === target.id) continue;
+    const wKey = w.word.toLowerCase();
+    const mKey = w.meaning.trim().toLowerCase();
+    if (seenWords.has(wKey) || seenMeanings.has(mKey)) continue;
+    seenWords.add(wKey);
+    seenMeanings.add(mKey);
+
+    if (targetPos && extractPrimaryPos(w.meaning) === targetPos) {
+      samePos.push(w);
+    } else {
+      otherPos.push(w);
+    }
+  }
+
+  const distractors: WordCard[] = [
+    ...shuffleArray(samePos),
+    ...shuffleArray(otherPos),
+  ].slice(0, Math.max(0, count - 1));
+
+  return shuffleArray([target, ...distractors]);
+}
+
+export interface SpellingDiffCell {
+  char: string;
+  state: 'ok' | 'err' | 'miss';
+}
+
+/**
+ * Compute LCS-aligned per-character spelling diff so one missing or extra letter
+ * does not mark the entire tail of the target word wrong.
+ */
+export function computeSpellingDiff(
+  targetWord: string,
+  typedWord: string
+): SpellingDiffCell[] {
+  const target = targetWord.trim();
+  const typed = typedWord.trim();
+  const n = target.length;
+  const m = typed.length;
+
+  if (m === 0) {
+    return target.split('').map((char) => ({ char, state: 'miss' }));
+  }
+
+  const tLow = target.toLowerCase();
+  const yLow = typed.toLowerCase();
+
+  // LCS table
+  const dp: number[][] = Array.from({ length: n + 1 }, () =>
+    new Array<number>(m + 1).fill(0)
+  );
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      if (tLow[i] === yLow[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const matchedTargetIndices = new Set<number>();
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (tLow[i] === yLow[j]) {
+      matchedTargetIndices.add(i);
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+
+  return target.split('').map((char, idx) => {
+    if (matchedTargetIndices.has(idx)) {
+      return { char, state: 'ok' as const };
+    }
+    if (idx < m) {
+      return { char, state: 'err' as const };
+    }
+    return { char, state: 'miss' as const };
+  });
+}
+
+export function computeEstimatedFinishDays(
+  unseenCount: number,
+  dailyNewLimit: number
+): number | null {
+  if (unseenCount <= 0 || dailyNewLimit <= 0) return null;
+  return Math.ceil(unseenCount / dailyNewLimit);
+}
+
+export function computeTotalStudySeconds(logs: DailyLog[]): number {
+  return logs.reduce((acc, log) => acc + Math.max(0, log.studySeconds ?? 0), 0);
+}
+
+export interface AchievementBadge {
+  id: string;
+  title: string;
+  description: string;
+  unlocked: boolean;
+  progressText: string;
+}
+
+export function computeAchievements(
+  words: WordCard[],
+  logs: DailyLog[],
+  books: WordBook[],
+  todayKey: string
+): AchievementBadge[] {
+  const learnedCount = words.filter((w) => w.status !== 'new').length;
+  const masteredCount = words.filter((w) => w.status === 'mastered').length;
+  const totalReviews = logs.reduce((sum, l) => sum + l.reviewed, 0);
+  const streak = computeStreak(logs, todayKey);
+  const noteCount = words.filter((w) => w.note.trim().length > 0).length;
+
+  return [
+    {
+      id: 'first-10',
+      title: '初露锋芒',
+      description: '累计学习 10 个新词',
+      unlocked: learnedCount >= 10,
+      progressText: `${Math.min(learnedCount, 10)} / 10`,
+    },
+    {
+      id: 'centurion',
+      title: '百词里程碑',
+      description: '累计学习 100 个新词',
+      unlocked: learnedCount >= 100,
+      progressText: `${Math.min(learnedCount, 100)} / 100`,
+    },
+    {
+      id: 'master-20',
+      title: '长时记忆官',
+      description: '20 个词进入「已掌握」',
+      unlocked: masteredCount >= 20,
+      progressText: `${Math.min(masteredCount, 20)} / 20`,
+    },
+    {
+      id: 'streak-7',
+      title: '七日连击',
+      description: '连续 7 天保持学习打卡',
+      unlocked: streak >= 7,
+      progressText: `${Math.min(streak, 7)} / 7 天`,
+    },
+    {
+      id: 'review-100',
+      title: '复习践行者',
+      description: '累计完成 100 次间隔复习',
+      unlocked: totalReviews >= 100,
+      progressText: `${Math.min(totalReviews, 100)} / 100`,
+    },
+    {
+      id: 'collector',
+      title: '笔记与词书家',
+      description: '拥有 ≥ 2 本词书或记下 ≥ 5 条笔记',
+      unlocked: books.length >= 2 || noteCount >= 5,
+      progressText: `${books.length} 词书 · ${noteCount} 笔记`,
+    },
+  ];
 }

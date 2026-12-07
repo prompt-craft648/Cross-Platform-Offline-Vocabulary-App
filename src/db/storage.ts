@@ -146,6 +146,59 @@ export async function deleteWord(wordId: string): Promise<void> {
   await txComplete(tx);
 }
 
+export async function deleteWordsBulk(wordIds: string[]): Promise<void> {
+  if (wordIds.length === 0) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_WORDS, 'readwrite');
+  const store = tx.objectStore(STORE_WORDS);
+  for (const id of wordIds) {
+    store.delete(id);
+  }
+  await txComplete(tx);
+}
+
+export async function moveWordsToBook(
+  wordIds: string[],
+  targetBookId: string
+): Promise<void> {
+  if (wordIds.length === 0) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_WORDS, 'readwrite');
+  const store = tx.objectStore(STORE_WORDS);
+  for (const id of wordIds) {
+    const word = await reqToPromise<WordCard | undefined>(store.get(id));
+    if (word) {
+      store.put(normalizeWordCard({ ...word, bookId: targetBookId }));
+    }
+  }
+  await txComplete(tx);
+}
+
+export async function resetWordsProgressBulk(wordIds: string[]): Promise<void> {
+  if (wordIds.length === 0) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_WORDS, 'readwrite');
+  const store = tx.objectStore(STORE_WORDS);
+  for (const id of wordIds) {
+    const word = await reqToPromise<WordCard | undefined>(store.get(id));
+    if (word) {
+      store.put(
+        normalizeWordCard({
+          ...word,
+          status: 'new',
+          intervalDays: 0,
+          reps: 0,
+          lapses: 0,
+          nextReviewDate: null,
+          learnedDate: null,
+          lastReviewedAt: null,
+        })
+      );
+    }
+  }
+  await txComplete(tx);
+}
+
 export async function resetBookProgress(bookId: string): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE_WORDS, 'readwrite');
@@ -191,6 +244,7 @@ export async function incrementDailyLog(
     forgot: Math.max(0, (existing?.forgot ?? 0) + (delta.forgot ?? 0)),
     fuzzy: Math.max(0, (existing?.fuzzy ?? 0) + (delta.fuzzy ?? 0)),
     known: Math.max(0, (existing?.known ?? 0) + (delta.known ?? 0)),
+    studySeconds: Math.max(0, (existing?.studySeconds ?? 0) + (delta.studySeconds ?? 0)),
   };
   store.put(next);
   await txComplete(tx);
