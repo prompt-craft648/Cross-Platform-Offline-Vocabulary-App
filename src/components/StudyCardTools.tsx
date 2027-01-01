@@ -209,7 +209,7 @@ export function SpellingPrompt({
     return () => window.clearTimeout(timer);
   }, [card.id, resetKey]);
 
-  const firstText = card.pronunciations[0]?.speakText || card.word;
+  const firstText = card.word;
   const maxHintLevel = Math.max(1, Math.min(4, card.word.trim().length - 1));
   const phoneticStr =
     card.pronunciations.length > 0
@@ -552,7 +552,7 @@ export function SessionSummaryCard({
                 className="missed-word-chip"
                 onClick={() =>
                   speakWord(
-                    w.pronunciations[0]?.speakText || w.word,
+                    w.word,
                     speechLang,
                     speechRate
                   )

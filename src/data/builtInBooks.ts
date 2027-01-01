@@ -51,8 +51,8 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   {
     word: 'advocate',
     pronunciations: [
-      { pos: 'v.', phonetic: '/ˈædvəkeɪt/', speakText: 'to advocate' },
-      { pos: 'n.', phonetic: '/ˈædvəkət/', speakText: 'an advocate' },
+      { pos: 'v.', phonetic: '/ˈædvəkeɪt/' },
+      { pos: 'n.', phonetic: '/ˈædvəkət/' },
     ],
     meaning: 'v. 提倡；拥护；主张 n. 提倡者；辩护人',
     englishMeaning: 'v. to publicly recommend or support; n. a person who publicly supports a cause.',
@@ -210,8 +210,8 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   {
     word: 'elaborate',
     pronunciations: [
-      { pos: 'adj.', phonetic: '/ɪˈlæbərət/', speakText: 'an elaborate plan' },
-      { pos: 'v.', phonetic: '/ɪˈlæbəreɪt/', speakText: 'to elaborate' },
+      { pos: 'adj.', phonetic: '/ɪˈlæbərət/' },
+      { pos: 'v.', phonetic: '/ɪˈlæbəreɪt/' },
     ],
     meaning: 'adj. 精心制作的；详尽的 v. 详细阐述；详尽说明',
     englishMeaning: 'adj. involving many carefully arranged parts; v. to develop or present in detail.',

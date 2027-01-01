@@ -339,8 +339,7 @@ export function LearnView({
 
   useEffect(() => {
     if (currentCard && (settings.autoSpeak || settings.studyMode === 'listen')) {
-      const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
-      speakWord(firstText, settings.speechLang, settings.speechRate);
+      speakWord(currentCard.word, settings.speechLang, settings.speechRate);
     }
   }, [
     currentCard?.id,
@@ -531,15 +530,13 @@ export function LearnView({
 
       if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
-        const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
-        speakWord(firstText, settings.speechLang, settings.speechRate);
+        speakWord(currentCard.word, settings.speechLang, settings.speechRate);
         return;
       }
 
       if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
-        const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
-        speakWord(firstText, settings.speechLang, settings.speechRate, { slow: true });
+        speakWord(currentCard.word, settings.speechLang, settings.speechRate, { slow: true });
         return;
       }
 
@@ -790,9 +787,7 @@ export function LearnView({
                     type="button"
                     className="listen-play-btn"
                     onClick={() => {
-                      const firstText =
-                        currentCard.pronunciations[0]?.speakText || currentCard.word;
-                      speakWord(firstText, settings.speechLang, settings.speechRate);
+                      speakWord(currentCard.word, settings.speechLang, settings.speechRate);
                     }}
                   >
                     <Headphones size={28} />
@@ -801,9 +796,7 @@ export function LearnView({
                     type="button"
                     className="btn btn-sm btn-subtle"
                     onClick={() => {
-                      const firstText =
-                        currentCard.pronunciations[0]?.speakText || currentCard.word;
-                      speakWord(firstText, settings.speechLang, settings.speechRate, {
+                      speakWord(currentCard.word, settings.speechLang, settings.speechRate, {
                         slow: true,
                       });
                     }}

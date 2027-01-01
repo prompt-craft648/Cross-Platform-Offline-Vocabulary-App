@@ -23,7 +23,7 @@ export function PronunciationRow({
       ? [{ phonetic: card.phonetic }]
       : [];
 
-  const firstSpeakText = items[0]?.speakText || card.word;
+  const firstSpeakText = card.word;
 
   const triggerSpeak = (text: string, key: string, slow: boolean = false) => {
     setPulseKey(key);
@@ -66,12 +66,9 @@ export function PronunciationRow({
   return (
     <div className="pron-list">
       {items.map((item, idx) => {
-        const textToSpeak = item.speakText || card.word;
+        const textToSpeak = card.word;
         const key = `${item.pos ?? 'p'}-${idx}`;
-        const tooltip =
-          item.speakText && item.speakText !== card.word
-            ? `点击听${item.pos ?? ''}重音发音：${item.speakText}`
-            : `点击朗读 ${card.word} (快捷键 R)`;
+        const tooltip = `点击朗读 ${card.word} (快捷键 R)`;
         return (
           <button
             key={key}

@@ -1,7 +1,7 @@
 import { normalizeWordCard, type WordBook, type WordCard } from '../types/models';
 
 export const STARTER_BOOK_ID = 'book-starter-core-30';
-export const STARTER_BOOK_VERSION = 2;
+export const STARTER_BOOK_VERSION = 3;
 
 export type StarterRichItem = Pick<
   WordCard,
@@ -20,8 +20,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'record',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈrekɔːd/', speakText: 'a record' },
-      { pos: 'v.', phonetic: '/rɪˈkɔːd/', speakText: 'to record' },
+      { pos: 'n.', phonetic: '/ˈrekɔːd/' },
+      { pos: 'v.', phonetic: '/rɪˈkɔːd/' },
     ],
     meaning: 'n. 记录；最高纪录；唱片 v. 记录；录制',
     englishMeaning:
@@ -60,8 +60,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'present',
     pronunciations: [
-      { pos: 'n./adj.', phonetic: '/ˈpreznt/', speakText: 'a present' },
-      { pos: 'v.', phonetic: '/prɪˈzent/', speakText: 'to present' },
+      { pos: 'n./adj.', phonetic: '/ˈpreznt/' },
+      { pos: 'v.', phonetic: '/prɪˈzent/' },
     ],
     meaning: 'n. 礼物；现在 adj. 出席的；现在的 v. 赠送；提出；展示',
     englishMeaning:
@@ -100,8 +100,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'project',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈprɒdʒekt/', speakText: 'a project' },
-      { pos: 'v.', phonetic: '/prəˈdʒekt/', speakText: 'to project' },
+      { pos: 'n.', phonetic: '/ˈprɒdʒekt/' },
+      { pos: 'v.', phonetic: '/prəˈdʒekt/' },
     ],
     meaning: 'n. 项目；工程；课题 v. 预测；投射；规划',
     englishMeaning:
@@ -137,8 +137,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'conduct',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈkɒndʌkt/', speakText: 'good conduct' },
-      { pos: 'v.', phonetic: '/kənˈdʌkt/', speakText: 'to conduct' },
+      { pos: 'n.', phonetic: '/ˈkɒndʌkt/' },
+      { pos: 'v.', phonetic: '/kənˈdʌkt/' },
     ],
     meaning: 'n. 行为；举止 v. 实施；进行；引导；传导',
     englishMeaning:
@@ -170,8 +170,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'progress',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈprəʊɡres/', speakText: 'good progress' },
-      { pos: 'v.', phonetic: '/prəˈɡres/', speakText: 'to progress' },
+      { pos: 'n.', phonetic: '/ˈprəʊɡres/' },
+      { pos: 'v.', phonetic: '/prəˈɡres/' },
     ],
     meaning: 'n. 进步；进展 v. 推进；进步',
     englishMeaning:
@@ -202,8 +202,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'attribute',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈætrɪbjuːt/', speakText: 'an attribute' },
-      { pos: 'v.', phonetic: '/əˈtrɪbjuːt/', speakText: 'to attribute' },
+      { pos: 'n.', phonetic: '/ˈætrɪbjuːt/' },
+      { pos: 'v.', phonetic: '/əˈtrɪbjuːt/' },
     ],
     meaning: 'n. 属性；特质 v. 把……归因于',
     englishMeaning:
@@ -235,8 +235,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'permit',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈpɜːmɪt/', speakText: 'a permit' },
-      { pos: 'v.', phonetic: '/pəˈmɪt/', speakText: 'to permit' },
+      { pos: 'n.', phonetic: '/ˈpɜːmɪt/' },
+      { pos: 'v.', phonetic: '/pəˈmɪt/' },
     ],
     meaning: 'n. 许可证；执照 v. 允许；准许',
     englishMeaning:

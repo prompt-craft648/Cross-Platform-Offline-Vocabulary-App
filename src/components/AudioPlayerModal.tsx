@@ -211,7 +211,7 @@ export function AudioPlayerModal({
     const { signal } = controller;
 
     const run = async () => {
-      const speakText = card.pronunciations[0]?.speakText || card.word;
+      const speakText = card.word;
       const repeats = playbackOptsRef.current.wordRepeats;
 
       for (let i = 0; i < repeats; i++) {

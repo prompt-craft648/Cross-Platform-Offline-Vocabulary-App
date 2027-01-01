@@ -1029,7 +1029,7 @@ export function BooksView({
                                   className="btn btn-sm btn-subtle"
                                   onClick={() =>
                                     speakWord(
-                                      w.pronunciations[0]?.speakText || w.word,
+                                      w.word,
                                       settings.speechLang,
                                       settings.speechRate
                                     )
@@ -1177,7 +1177,7 @@ export function BooksView({
                             className="btn btn-sm btn-subtle"
                             onClick={() =>
                               speakWord(
-                                w.pronunciations[0]?.speakText || w.word,
+                                w.word,
                                 settings.speechLang,
                                 settings.speechRate
                               )

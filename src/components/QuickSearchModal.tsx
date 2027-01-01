@@ -229,7 +229,7 @@ export function QuickSearchModal({
                         title="朗读"
                         onClick={() =>
                           speakWord(
-                            selectedCard.pronunciations[0]?.speakText || selectedCard.word,
+                            selectedCard.word,
                             settings.speechLang,
                             settings.speechRate
                           )
