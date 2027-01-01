@@ -211,22 +211,12 @@ fun SettingsScreen(
                     onCheckedChange = { checked -> onUpdateSettings { it.copy(bluetoothKeepAlive = checked) } },
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("蓝牙冷起播缓冲", style = MaterialTheme.typography.bodyMedium, color = palette.text)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(0, 250, 300, 500).forEach { ms ->
-                            FilterChip(
-                                selected = s.bluetoothPreRollMs == ms,
-                                onClick = { onUpdateSettings { it.copy(bluetoothPreRollMs = ms) } },
-                                label = { Text("${ms}ms") },
-                            )
-                        }
-                    }
-                }
+                ChipSelectorRow(
+                    label = "蓝牙冷起播缓冲",
+                    options = listOf(0, 250, 300, 500).map { it to "${it}ms" },
+                    selected = s.bluetoothPreRollMs,
+                    onSelect = { ms -> onUpdateSettings { it.copy(bluetoothPreRollMs = ms) } },
+                )
 
                 SettingsSwitchRow(
                     title = "翻卡/切词自动发音",
