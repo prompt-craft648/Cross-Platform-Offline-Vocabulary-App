@@ -363,6 +363,10 @@ export async function initDatabase(): Promise<{
                 normalizeWordCard({
                   ...bw,
                   pronunciations: tmpl.pronunciations,
+                  examples:
+                    tmpl.examples.length > bw.examples.length
+                      ? tmpl.examples
+                      : bw.examples,
                 })
               );
             }

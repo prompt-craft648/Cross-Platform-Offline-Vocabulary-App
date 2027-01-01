@@ -1,7 +1,7 @@
 import { normalizeWordCard, type WordBook, type WordCard } from '../types/models';
 
 export const STARTER_BOOK_ID = 'book-starter-core-30';
-export const STARTER_BOOK_VERSION = 4;
+export const STARTER_BOOK_VERSION = 5;
 
 export type StarterRichItem = Pick<
   WordCard,
@@ -145,6 +145,10 @@ export const STARTER_ITEMS: StarterRichItem[] = [
       'n. the manner in which a person behaves; v. to organize and carry out an activity, or transmit heat/electricity.',
     examples: [
       {
+        en: 'Her calm conduct during the interview impressed everyone.',
+        zh: '她在面试中沉着冷静的举止给所有人留下了深刻印象。',
+      },
+      {
         en: 'They plan to conduct a memory experiment with spaced intervals.',
         zh: '他们计划用间隔重复法进行一项记忆实验。',
       },
@@ -181,6 +185,10 @@ export const STARTER_ITEMS: StarterRichItem[] = [
         en: 'Consistent daily review guarantees steady progress.',
         zh: '坚持每天复习能确保稳步进步。',
       },
+      {
+        en: 'Students progress much faster when they review words on schedule.',
+        zh: '按计划复习单词时，学生进步得快得多。',
+      },
     ],
     wordForms: [
       { label: '过去式', form: 'progressed' },
@@ -209,6 +217,10 @@ export const STARTER_ITEMS: StarterRichItem[] = [
     englishMeaning:
       'n. a quality or feature regarded as a characteristic of someone or something; v. to regard something as caused by.',
     examples: [
+      {
+        en: 'Patience is a key attribute of every successful language learner.',
+        zh: '耐心是每位成功语言学习者的核心特质。',
+      },
       {
         en: 'She attributes her large vocabulary to daily spaced repetition.',
         zh: '她把自己庞大的词汇量归功于每天的间隔重复。',
@@ -242,6 +254,10 @@ export const STARTER_ITEMS: StarterRichItem[] = [
     englishMeaning:
       'n. an official document giving authorization; v. to allow someone to do something or make possible.',
     examples: [
+      {
+        en: 'You need a special permit to park inside the campus.',
+        zh: '在校内停车需要办理专用许可证。',
+      },
       {
         en: 'Local storage permits the app to run smoothly without internet.',
         zh: '本地存储让应用无需联网也能流畅运行。',

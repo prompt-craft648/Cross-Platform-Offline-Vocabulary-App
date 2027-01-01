@@ -83,6 +83,7 @@ export function AudioPlayerModal({
   );
   const [playing, setPlaying] = useState(false);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [activeExampleIdx, setActiveExampleIdx] = useState(0);
   const [stageLabel, setStageLabel] = useState('就绪 · 点击播放开始离线磨耳朵');
 
   const [wordRepeats, setWordRepeats] = useState(2);
@@ -144,6 +145,7 @@ export function AudioPlayerModal({
   // Reset index when source or shuffle changes
   useEffect(() => {
     setCurrentIndex(0);
+    setActiveExampleIdx(0);
     setPlaying(false);
     setStageLabel('就绪 · 点击播放开始离线磨耳朵');
   }, [source, shuffle]);
@@ -216,6 +218,7 @@ export function AudioPlayerModal({
     const { signal } = controller;
 
     const run = async () => {
+      setActiveExampleIdx(0);
       const speakText = card.word;
       const repeats = playbackOptsRef.current.wordRepeats;
 
@@ -252,17 +255,33 @@ export function AudioPlayerModal({
         }
       }
 
-      const firstEx = card.examples[0]?.en || card.example;
-      if (playbackOptsRef.current.readExample && firstEx) {
-        if (signal.aborted) return;
-        setStageLabel('朗读语境例句');
-        await speakUtteranceAsync(
-          firstEx,
-          settings.speechLang,
-          playbackOptsRef.current.rate,
-          signal
-        );
-        if (signal.aborted) return;
+      const examplesList =
+        card.examples.length > 0
+          ? card.examples
+          : card.example
+          ? [{ en: card.example, zh: '' }]
+          : [];
+
+      if (playbackOptsRef.current.readExample && examplesList.length > 0) {
+        for (let ei = 0; ei < examplesList.length; ei++) {
+          if (signal.aborted) return;
+          setActiveExampleIdx(ei);
+          setStageLabel(
+            examplesList.length > 1
+              ? `朗读语境例句 (${ei + 1}/${examplesList.length})`
+              : '朗读语境例句'
+          );
+          await speakUtteranceAsync(
+            examplesList[ei].en,
+            settings.speechLang,
+            playbackOptsRef.current.rate,
+            signal
+          );
+          if (signal.aborted) return;
+          if (ei + 1 < examplesList.length) {
+            await abortableSleep(500, signal);
+          }
+        }
       }
 
       setStageLabel('记忆停顿中...');
@@ -300,11 +319,13 @@ export function AudioPlayerModal({
 
   const handlePrev = () => {
     if (playlist.length === 0) return;
+    setActiveExampleIdx(0);
     setCurrentIndex((i) => (i - 1 + playlist.length) % playlist.length);
   };
 
   const handleNext = () => {
     if (playlist.length === 0) return;
+    setActiveExampleIdx(0);
     setCurrentIndex((i) => (i + 1) % playlist.length);
   };
 
@@ -415,16 +436,31 @@ export function AudioPlayerModal({
 
               <div className="walkman-meaning">{currentCard.meaning}</div>
 
-              {(currentCard.examples[0]?.en || currentCard.example) && (
-                <div className="walkman-example">
-                  <div>{currentCard.examples[0]?.en || currentCard.example}</div>
-                  {currentCard.examples[0]?.zh && (
-                    <div style={{ fontSize: 12, opacity: 0.78, marginTop: 3 }}>
-                      {currentCard.examples[0].zh}
-                    </div>
-                  )}
-                </div>
-              )}
+              {(() => {
+                const exList =
+                  currentCard.examples.length > 0
+                    ? currentCard.examples
+                    : currentCard.example
+                    ? [{ en: currentCard.example, zh: '' }]
+                    : [];
+                const activeEx = exList[activeExampleIdx] ?? exList[0];
+                if (!activeEx) return null;
+                return (
+                  <div className="walkman-example">
+                    {exList.length > 1 && (
+                      <div style={{ fontSize: 11, color: 'var(--learn)', fontWeight: 700, marginBottom: 4 }}>
+                        例句 {Math.min(activeExampleIdx + 1, exList.length)} / {exList.length}
+                      </div>
+                    )}
+                    <div>{activeEx.en}</div>
+                    {activeEx.zh && (
+                      <div style={{ fontSize: 12, opacity: 0.78, marginTop: 3 }}>
+                        {activeEx.zh}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="progress-track" style={{ width: '100%', marginTop: 6 }}>
                 <div

@@ -58,6 +58,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
     englishMeaning: 'v. to publicly recommend or support; n. a person who publicly supports a cause.',
     examples: [
       { en: 'Cognitive scientists strongly advocate spaced repetition for long-term memory.', zh: '认知科学家强烈提倡用间隔重复来建立长时记忆。' },
+      { en: 'She has long been a passionate advocate for open-source education.', zh: '她长期以来一直是开源教育的热情倡导者。' },
     ],
     wordForms: [{ label: '过去式', form: 'advocated' }, { label: '复数', form: 'advocates' }],
     collocations: [{ phrase: 'advocate for', meaning: '为……奔走呼吁' }, { phrase: 'a staunch advocate', meaning: '坚定的拥护者' }],
@@ -216,6 +217,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
     meaning: 'adj. 精心制作的；详尽的 v. 详细阐述；详尽说明',
     englishMeaning: 'adj. involving many carefully arranged parts; v. to develop or present in detail.',
     examples: [
+      { en: 'The textbook includes an elaborate diagram of the memory curve.', zh: '这本教材附有一张精心绘制的记忆曲线图。' },
       { en: 'Could you elaborate on why you chose this word in the sentence?', zh: '你能详细说说为什么在这句话里选这个词吗？' },
     ],
     wordForms: [{ label: '过去式', form: 'elaborated' }, { label: '副词', form: 'elaborately' }],
