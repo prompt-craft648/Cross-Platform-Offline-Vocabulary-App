@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -257,7 +258,7 @@ fun BooksScreen(
                     onClick = { sortMenuExpanded = true },
                     shape = RoundedCornerShape(12.dp),
                 ) {
-                    Icon(Icons.Rounded.Sort, contentDescription = "排序", modifier = Modifier.size(20.dp))
+                    Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = "排序", modifier = Modifier.size(20.dp))
                 }
                 DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
                     WordSort.entries.forEach { s ->

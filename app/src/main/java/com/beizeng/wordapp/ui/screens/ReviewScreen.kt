@@ -1,6 +1,7 @@
 package com.beizeng.wordapp.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.clickable
@@ -183,6 +184,9 @@ fun ReviewScreen(
 
         onCommitReviewRating(res.updatedCard, rating, elapsedSec)
         undoStack = (undoStack + ReviewUndoSnapshot(queue, card, rating, elapsedSec)).takeLast(12)
+        revealed = false
+        pickedQuizWord = null
+        typedSpelling = ""
         cardStepCounter++
         queue = nextQueue
 
@@ -516,6 +520,7 @@ fun ReviewScreen(
                         AnimatedVisibility(
                             visible = revealed,
                             enter = fadeIn() + expandVertically(),
+                            exit = ExitTransition.None,
                         ) {
                             Column {
                                 if (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN) {

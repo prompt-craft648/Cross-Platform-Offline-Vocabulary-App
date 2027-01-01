@@ -1,6 +1,7 @@
 package com.beizeng.wordapp.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.expandVertically
 import androidx.compose.foundation.background
@@ -166,6 +167,9 @@ fun LearnScreen(
             studySecondsDelta = elapsedSec,
         )).takeLast(12)
 
+        revealed = false
+        pickedQuizWord = null
+        typedSpelling = ""
         cardStepCounter++
         queue = res.nextQueue
         if (res.nextQueue.isEmpty() && initialSessionCount > 0) {
@@ -492,6 +496,7 @@ fun LearnScreen(
                         AnimatedVisibility(
                             visible = revealed,
                             enter = fadeIn() + expandVertically(),
+                            exit = ExitTransition.None,
                         ) {
                             Column {
                                 if (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN) {
