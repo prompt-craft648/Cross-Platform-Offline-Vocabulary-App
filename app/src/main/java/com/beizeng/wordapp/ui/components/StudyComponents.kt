@@ -107,11 +107,10 @@ fun StudyModeDropdownChip(
 }
 
 /**
- * Full-height fixed-size flashcard deck with pre-rendered next card underneath:
- * - Renders the REAL next card (`nextCardContent`) inside the underlying deck frame so
- *   dragging left/right smoothly reveals & scales up the actual upcoming word (never a blank box!).
- * - When a card exits via swipe, `promoteFromSwipe` lets the promoted card start at exact
- *   `scale=1f, y=0f, alpha=1f` matching the final frame of the underlying card -> ZERO blink or bounce!
+ * Full-height fixed-size flashcard deck for pure non-destructive card browsing:
+ * - Drag LEFT  -> previews & advances to NEXT card (`nextCardContent`) without grading
+ * - Drag RIGHT -> previews & returns to PREVIOUS card (`prevCardContent`) without grading
+ * - 1:1 zero-flicker handoff when promoted from swipe (`promotedFromSwipe = true`)
  */
 @Composable
 fun SwipeableStudyCard(
@@ -119,12 +118,14 @@ fun SwipeableStudyCard(
     swipeEnabled: Boolean,
     hasNextCard: Boolean = true,
     promotedFromSwipe: Boolean = false,
-    leftLabel: String,
-    rightLabel: String,
+    accentColor: Color = WordAppTheme.palette.learn,
+    leftLabel: String = "下一词",
+    rightLabel: String = "上一词",
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
     modifier: Modifier = Modifier,
     nextCardContent: (@Composable BoxScope.() -> Unit)? = null,
+    prevCardContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val palette = WordAppTheme.palette
@@ -132,7 +133,7 @@ fun SwipeableStudyCard(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
-    val commitThresholdPx = (screenWidthPx * 0.25f).coerceIn(160f, 310f)
+    val commitThresholdPx = (screenWidthPx * 0.24f).coerceIn(155f, 300f)
     val flyOutX = screenWidthPx * 1.25f
 
     val offsetX = remember(cardKey) { Animatable(0f) }
@@ -142,7 +143,7 @@ fun SwipeableStudyCard(
     var isDismissing by remember(cardKey) { mutableStateOf(false) }
     var crossedThreshold by remember(cardKey) { mutableStateOf(false) }
 
-    // Smooth entrance only when switching via button tap; swipe handoff is already 1:1 at 1.0f!
+    // Smooth entrance only when switching via rating button; swipe handoff is already 1:1 at 1.0f!
     LaunchedEffect(cardKey) {
         if (!promotedFromSwipe) {
             launch {
@@ -162,19 +163,19 @@ fun SwipeableStudyCard(
     val borderColor by animateColorAsState(
         targetValue = when {
             !swipeEnabled || abs(offsetX.value) < 18f -> palette.border.copy(alpha = 0.5f)
-            isRightDrag -> palette.ok.copy(alpha = 0.35f + 0.65f * dragProgress)
-            else -> palette.danger.copy(alpha = 0.35f + 0.65f * dragProgress)
+            else -> accentColor.copy(alpha = 0.3f + 0.65f * dragProgress)
         },
         animationSpec = tween(90),
         label = "swipe_border",
     )
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Pre-rendered REAL next card underneath — smoothly scales 0.955 -> 1.0 & brightens as you drag!
+        // Pre-rendered REAL upcoming card underneath — switches dynamically between next (left drag) & prev (right drag)!
         if (hasNextCard) {
             val underScale = 0.955f + 0.045f * dragProgress
             val underShiftY = with(density) { (10.dp * (1f - dragProgress)).toPx() }
             val scrimAlpha = (1f - dragProgress) * if (palette.isDark) 0.32f else 0.14f
+            val underPreview = if (isRightDrag && prevCardContent != null) prevCardContent else nextCardContent
             Surface(
                 shape = RoundedCornerShape(26.dp),
                 color = palette.surface,
@@ -189,10 +190,9 @@ fun SwipeableStudyCard(
                     },
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    if (nextCardContent != null) {
-                        nextCardContent()
+                    if (underPreview != null) {
+                        underPreview()
                     }
-                    // Subtle depth dimming veil that lifts completely to 0 as next card arrives
                     if (scrimAlpha > 0.005f) {
                         Box(
                             modifier = Modifier
@@ -301,10 +301,9 @@ fun SwipeableStudyCard(
             }
 
             if (swipeEnabled && abs(offsetX.value) > 22f) {
-                val stampColor = if (isRightDrag) palette.ok else palette.danger
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = stampColor.copy(alpha = 0.94f),
+                    color = accentColor.copy(alpha = 0.94f),
                     modifier = Modifier
                         .align(if (isRightDrag) Alignment.TopStart else Alignment.TopEnd)
                         .padding(18.dp)
@@ -944,7 +943,7 @@ fun NextCardFrontPreview(
                     }
                     Spacer(Modifier.height(36.dp))
                     Text(
-                        text = "点卡片看释义 · 左右滑直接切词",
+                        text = "点卡片看释义 · 左右滑翻看词卡（不计评定）",
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.muted.copy(alpha = 0.7f),
                     )

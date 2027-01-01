@@ -131,7 +131,8 @@ fun ReviewScreen(
 
     val currentWordId = queue.firstOrNull()
     val currentCard = currentWordId?.let { wordMap[it] }
-    val nextCard = queue.getOrNull(1)?.let { wordMap[it] }
+    val nextCard = if (queue.size > 1) wordMap[queue[1]] else null
+    val prevCard = if (queue.size > 1) wordMap[queue.last()] else null
 
     val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
         if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
@@ -155,11 +156,30 @@ fun ReviewScreen(
         }
     }
 
-    fun handleRating(rating: ReviewRating, fromSwipe: Boolean = false) {
+    /**
+     * Pure non-destructive browsing swipe: rotates the queue forward (next) or backward (prev)
+     * WITHOUT recording any review rating, interval update, or daily log increment.
+     */
+    fun browseCard(forward: Boolean) {
+        if (queue.size <= 1) return
+        speechEngine.stopAll()
+        promotedFromSwipe = true
+        revealed = false
+        pickedQuizWord = null
+        typedSpelling = ""
+        cardStepCounter++
+        queue = if (forward) {
+            queue.drop(1) + queue.first()
+        } else {
+            listOf(queue.last()) + queue.dropLast(1)
+        }
+    }
+
+    fun handleRating(rating: ReviewRating) {
         val card = currentCard ?: return
         // Immediately stop previous word/sentence playback so new card speaks cleanly & never gets skipped
         speechEngine.stopAll()
-        promotedFromSwipe = fromSwipe
+        promotedFromSwipe = false
 
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.applyReviewRating(
@@ -398,18 +418,30 @@ fun ReviewScreen(
                 ) {
                     SwipeableStudyCard(
                         cardKey = "${currentCard.id}-$cardStepCounter",
-                        swipeEnabled = true, // Always swipeable, front AND back!
+                        swipeEnabled = queue.size > 1,
                         hasNextCard = nextCard != null,
                         promotedFromSwipe = promotedFromSwipe,
-                        leftLabel = "不记得",
-                        rightLabel = "记得",
-                        onSwipeLeft = { handleRating(ReviewRating.FORGOT, fromSwipe = true) },
-                        onSwipeRight = { handleRating(ReviewRating.KNOWN, fromSwipe = true) },
+                        accentColor = palette.review,
+                        leftLabel = "下一词",
+                        rightLabel = "上一词",
+                        onSwipeLeft = { browseCard(forward = true) },
+                        onSwipeRight = { browseCard(forward = false) },
                         nextCardContent = nextCard?.let { nc ->
                             {
                                 NextCardFrontPreview(
                                     card = nc,
                                     statusLabel = formatCardStatusLabel(nc),
+                                    statusColor = palette.review,
+                                    studyMode = studyMode,
+                                    speechLang = settings.speechLang,
+                                )
+                            }
+                        },
+                        prevCardContent = prevCard?.let { pc ->
+                            {
+                                NextCardFrontPreview(
+                                    card = pc,
+                                    statusLabel = formatCardStatusLabel(pc),
                                     statusColor = palette.review,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
@@ -480,7 +512,7 @@ fun ReviewScreen(
                                                 )
                                                 Spacer(Modifier.height(36.dp))
                                                 Text(
-                                                    text = "点卡片核对释义 · 左右滑直接评定",
+                                                    text = "点卡片核对释义 · 左右滑翻看词卡（不计评定）",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = palette.muted.copy(alpha = 0.7f),
                                                 )
@@ -495,7 +527,7 @@ fun ReviewScreen(
                                                 )
                                                 Spacer(Modifier.height(32.dp))
                                                 Text(
-                                                    text = "点卡片核对英文 · 左右滑直接评定",
+                                                    text = "点卡片核对英文 · 左右滑翻看词卡（不计评定）",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = palette.muted.copy(alpha = 0.7f),
                                                 )

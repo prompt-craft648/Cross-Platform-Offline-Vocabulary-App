@@ -113,8 +113,10 @@ fun LearnScreen(
 
     val currentItem = queue.firstOrNull()
     val currentCard = currentItem?.let { wordMap[it.wordId] }
-    val nextItem = queue.getOrNull(1)
+    val nextItem = if (queue.size > 1) queue[1] else null
     val nextCard = nextItem?.let { wordMap[it.wordId] }
+    val prevItem = if (queue.size > 1) queue.last() else null
+    val prevCard = prevItem?.let { wordMap[it.wordId] }
 
     val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
         if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
@@ -138,11 +140,30 @@ fun LearnScreen(
         }
     }
 
-    fun handleLearnOutcome(outcome: LearnOutcome, fromSwipe: Boolean = false) {
+    /**
+     * Pure non-destructive browsing swipe: rotates the learn deck forward (next) or backward (prev)
+     * WITHOUT advancing stages or graduating the word.
+     */
+    fun browseCard(forward: Boolean) {
+        if (queue.size <= 1) return
+        speechEngine.stopAll()
+        promotedFromSwipe = true
+        revealed = false
+        pickedQuizWord = null
+        typedSpelling = ""
+        cardStepCounter++
+        queue = if (forward) {
+            queue.drop(1) + queue.first()
+        } else {
+            listOf(queue.last()) + queue.dropLast(1)
+        }
+    }
+
+    fun handleLearnOutcome(outcome: LearnOutcome) {
         val card = currentCard ?: return
         // Immediately stop any previous word/sentence playback so new card never bleeds or gets skipped
         speechEngine.stopAll()
-        promotedFromSwipe = fromSwipe
+        promotedFromSwipe = false
 
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.advanceLearnQueue(
@@ -350,19 +371,32 @@ fun LearnScreen(
                 ) {
                     SwipeableStudyCard(
                         cardKey = "${currentCard.id}-$cardStepCounter",
-                        swipeEnabled = true, // Always swipeable, front AND back!
+                        swipeEnabled = queue.size > 1,
                         hasNextCard = nextCard != null,
                         promotedFromSwipe = promotedFromSwipe,
-                        leftLabel = "还没记住",
-                        rightLabel = "记住了",
-                        onSwipeLeft = { handleLearnOutcome(LearnOutcome.AGAIN, fromSwipe = true) },
-                        onSwipeRight = { handleLearnOutcome(LearnOutcome.REMEMBER, fromSwipe = true) },
+                        accentColor = palette.learn,
+                        leftLabel = "下一词",
+                        rightLabel = "上一词",
+                        onSwipeLeft = { browseCard(forward = true) },
+                        onSwipeRight = { browseCard(forward = false) },
                         nextCardContent = nextCard?.let { nc ->
                             val nStage = nextItem?.stage ?: 0
                             {
                                 NextCardFrontPreview(
                                     card = nc,
                                     statusLabel = "第 ${nStage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
+                                    statusColor = palette.learn,
+                                    studyMode = studyMode,
+                                    speechLang = settings.speechLang,
+                                )
+                            }
+                        },
+                        prevCardContent = prevCard?.let { pc ->
+                            val pStage = prevItem?.stage ?: 0
+                            {
+                                NextCardFrontPreview(
+                                    card = pc,
+                                    statusLabel = "第 ${pStage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
                                     statusColor = palette.learn,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
@@ -434,7 +468,7 @@ fun LearnScreen(
                                                 )
                                                 Spacer(Modifier.height(36.dp))
                                                 Text(
-                                                    text = "点卡片看释义 · 左右滑直接切词",
+                                                    text = "点卡片看释义 · 左右滑翻看词卡（不计评定）",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = palette.muted.copy(alpha = 0.7f),
                                                 )
@@ -449,7 +483,7 @@ fun LearnScreen(
                                                 )
                                                 Spacer(Modifier.height(32.dp))
                                                 Text(
-                                                    text = "点卡片核对英文 · 左右滑直接切词",
+                                                    text = "点卡片核对英文 · 左右滑翻看词卡（不计评定）",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = palette.muted.copy(alpha = 0.7f),
                                                 )
