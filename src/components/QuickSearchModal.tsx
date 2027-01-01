@@ -7,6 +7,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { isDueForReview } from '../core/srs';
 import type { AppSettings, WordBook, WordCard } from '../types/models';
 import { formatShortDate } from '../utils/date';
 import { speakWord } from '../utils/speech';
@@ -20,6 +21,7 @@ interface QuickSearchModalProps {
   initialQuery?: string;
   onUpdateWord: (updated: WordCard) => Promise<void>;
   onEditWord: (card: WordCard) => void;
+  onNotify?: (msg: string) => void;
   onClose: () => void;
 }
 
@@ -38,6 +40,7 @@ export function QuickSearchModal({
   initialQuery = '',
   onUpdateWord,
   onEditWord,
+  onNotify,
   onClose,
 }: QuickSearchModalProps) {
   const [query, setQuery] = useState(initialQuery);
@@ -116,6 +119,10 @@ export function QuickSearchModal({
   }, [matches, selectedId]);
 
   const scheduleReviewToday = async (card: WordCard) => {
+    if (isDueForReview(card, todayKey)) {
+      onNotify?.(`「${card.word}」已在今日复习队列中`);
+      return;
+    }
     await onUpdateWord({
       ...card,
       status: card.status === 'new' ? 'learning' : card.status,
@@ -123,6 +130,7 @@ export function QuickSearchModal({
       learnedDate: card.learnedDate ?? todayKey,
       nextReviewDate: todayKey,
     });
+    onNotify?.(`已将「${card.word}」加入今日复习队列`);
   };
 
   return (
@@ -257,12 +265,18 @@ export function QuickSearchModal({
                     </button>
                     <button
                       type="button"
-                      className="meta-chip-btn"
+                      className={`meta-chip-btn ${
+                        isDueForReview(selectedCard, todayKey) ? 'has-note' : ''
+                      }`}
                       onClick={() => void scheduleReviewToday(selectedCard)}
                       title="将该词加入今日复习队列"
                     >
                       <CalendarPlus size={13} />
-                      <span>今日复习</span>
+                      <span>
+                        {isDueForReview(selectedCard, todayKey)
+                          ? '已在今日复习'
+                          : '加入今日复习'}
+                      </span>
                     </button>
                     <button
                       type="button"

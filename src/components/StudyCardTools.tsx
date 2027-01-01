@@ -7,6 +7,7 @@ import {
   RotateCw,
   Star,
   StickyNote,
+  Volume1,
   Volume2,
   XCircle,
 } from 'lucide-react';
@@ -178,6 +179,7 @@ function buildProgressiveMask(word: string, level: number): string {
 
 export function SpellingPrompt({
   card,
+  resetKey,
   speechLang,
   speechRate,
   soundEffects = true,
@@ -185,6 +187,7 @@ export function SpellingPrompt({
   onSkip,
 }: {
   card: WordCard;
+  resetKey?: string | number;
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
   soundEffects?: boolean;
@@ -204,7 +207,7 @@ export function SpellingPrompt({
       inputRef.current?.focus({ preventScroll: true });
     }, 50);
     return () => window.clearTimeout(timer);
-  }, [card.id]);
+  }, [card.id, resetKey]);
 
   const firstText = card.pronunciations[0]?.speakText || card.word;
   const maxHintLevel = Math.max(1, Math.min(4, card.word.trim().length - 1));
@@ -239,7 +242,16 @@ export function SpellingPrompt({
           title="朗读发音 (Alt+R)"
         >
           <Volume2 size={14} />
-          听发音提示
+          听发音
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-subtle"
+          onClick={() => speakWord(firstText, speechLang, speechRate, { slow: true })}
+          title="慢速清晰朗读"
+        >
+          <Volume1 size={14} />
+          慢读
         </button>
         <button
           type="button"

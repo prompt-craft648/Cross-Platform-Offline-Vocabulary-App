@@ -45,7 +45,7 @@ interface BooksViewProps {
   todayKey: string;
   onSelectBook: (bookId: string) => void;
   onCreateBook: (name: string) => Promise<WordBook>;
-  onInstallBuiltInPack: (pack: BuiltInBookPack) => Promise<void>;
+  onInstallBuiltInPack: (pack: BuiltInBookPack) => Promise<WordBook | null>;
   onRenameBook: (bookId: string, name: string) => Promise<void>;
   onExportBookJson: (bookId: string) => void;
   onExportBookCsv: (bookId: string) => void;
@@ -292,7 +292,10 @@ export function BooksView({
   const handleInstallPack = async (pack: BuiltInBookPack) => {
     setInstallingPackId(pack.packId);
     try {
-      await onInstallBuiltInPack(pack);
+      const created = await onInstallBuiltInPack(pack);
+      if (created) {
+        setInspectBookId(created.id);
+      }
     } finally {
       setInstallingPackId(null);
     }

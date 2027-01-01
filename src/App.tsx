@@ -49,6 +49,7 @@ import {
   type PwaOfflineStatus,
 } from './utils/pwaStatus';
 import { clearAllSessions, clearBookSessions } from './utils/sessionStore';
+import { configureSpeechRuntime } from './utils/speech';
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -181,6 +182,19 @@ export function App() {
     void reloadAll().finally(() => setLoading(false));
     void requestPersistentStorage(true);
   }, [reloadAll]);
+
+  // Sync speech voice & Bluetooth keep-alive runtime settings
+  useEffect(() => {
+    configureSpeechRuntime({
+      voiceURI: settings.speechVoiceURI,
+      bluetoothKeepAlive: settings.bluetoothKeepAlive,
+      bluetoothPreRollMs: settings.bluetoothPreRollMs,
+    });
+  }, [
+    settings.bluetoothKeepAlive,
+    settings.bluetoothPreRollMs,
+    settings.speechVoiceURI,
+  ]);
 
   // Apply multi-theme palette + fontScale + theme-color meta
   useEffect(() => {
@@ -319,7 +333,7 @@ export function App() {
   );
 
   const handleInstallBuiltInPack = useCallback(
-    async (pack: BuiltInBookPack) => {
+    async (pack: BuiltInBookPack): Promise<WordBook | null> => {
       const now = Date.now();
       const bookId = createId('book');
       const book: WordBook = {
@@ -359,8 +373,10 @@ export function App() {
         setWords((prev) => [...prev, ...cards]);
         await handleUpdateSettings({ activeBookId: bookId });
         notify(`已离线安装「${pack.name}」（共 ${cards.length} 词）`);
+        return book;
       } catch {
         notify('安装词书失败，请检查本地存储空间');
+        return null;
       }
     },
     [handleUpdateSettings, notify]
@@ -886,6 +902,7 @@ export function App() {
           onChangeStudyMode={(studyMode: StudyMode) =>
             void handleUpdateSettings({ studyMode })
           }
+          onNotify={notify}
           onGoToReview={() => {
             setReviewInitialScope(undefined);
             setActiveTab('review');
@@ -911,6 +928,7 @@ export function App() {
           onChangeStudyMode={(studyMode: StudyMode) =>
             void handleUpdateSettings({ studyMode })
           }
+          onNotify={notify}
           onGoToLearn={() => setActiveTab('learn')}
         />
       )}
@@ -980,6 +998,7 @@ export function App() {
           initialQuery={searchInitialQuery}
           onUpdateWord={handleUpdateWord}
           onEditWord={(card) => setEditingWord(card)}
+          onNotify={notify}
           onClose={() => setShowSearch(false)}
         />
       )}
@@ -1006,6 +1025,9 @@ export function App() {
           masteryThresholdDays={settings.masteryThresholdDays}
           onSave={async (updated) => {
             await handleUpdateWord(updated);
+            if (updated.status !== editingWord.status) {
+              clearAllSessions();
+            }
             notify(`已更新词条：${updated.word}`);
           }}
           onClose={() => setEditingWord(null)}

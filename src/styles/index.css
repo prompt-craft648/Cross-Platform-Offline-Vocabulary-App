@@ -2753,6 +2753,49 @@ button {
   margin-inline: auto;
 }
 
+/* Slow speak button, speaking pulse & Bluetooth voice guide */
+.pron-pill.speaking,
+.speak-btn.speaking {
+  border-color: var(--learn);
+  background: var(--learn-soft);
+  color: var(--learn);
+  transform: scale(0.97);
+}
+
+.slow-speak-btn {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.slow-speak-btn:hover {
+  border-style: solid;
+  color: var(--learn);
+}
+
+.voice-guide-box {
+  padding: 13px 14px;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.voice-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+}
+
+.voice-status-row strong {
+  color: var(--text);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

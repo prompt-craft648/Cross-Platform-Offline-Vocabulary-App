@@ -9,6 +9,7 @@ import {
   PlusCircle,
   RotateCcw,
   Undo2,
+  Volume1,
 } from 'lucide-react';
 import {
   advanceLearnQueue,
@@ -30,6 +31,7 @@ import {
   loadLearnSession,
   saveLearnSession,
 } from '../utils/sessionStore';
+import { ensureAudioKeepAlive } from '../utils/audioKeepAlive';
 import { triggerHaptic } from '../utils/haptics';
 import { playSoundFx } from '../utils/soundFx';
 import { speakWord } from '../utils/speech';
@@ -68,6 +70,7 @@ interface LearnViewProps {
   onEditWord: (card: WordCard) => void;
   onLookupWord: (word: string) => void;
   onChangeStudyMode: (mode: StudyMode) => void;
+  onNotify?: (msg: string) => void;
   onGoToReview: () => void;
   onOpenImport: () => void;
 }
@@ -94,6 +97,7 @@ export function LearnView({
   onEditWord,
   onLookupWord,
   onChangeStudyMode,
+  onNotify,
   onGoToReview,
   onOpenImport,
 }: LearnViewProps) {
@@ -116,6 +120,7 @@ export function LearnView({
   const [revealed, setRevealed] = useState(false);
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
   const [quizResult, setQuizResult] = useState<QuizCheckResult | null>(null);
+  const [turnCounter, setTurnCounter] = useState(0);
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [exitAnim, setExitAnim] = useState<'good' | 'again' | null>(null);
@@ -182,6 +187,7 @@ export function LearnView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
       setUndoStack([]);
     },
     [unseenWords]
@@ -203,6 +209,7 @@ export function LearnView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
       setUndoStack([]);
     },
     [wordMap]
@@ -269,12 +276,18 @@ export function LearnView({
     [queue, wordMap]
   );
 
-  // Persist active non-drill learn session
+  // Persist active non-drill learn session only once progress exists
   useEffect(() => {
     if (!activeBook || drillMode) return;
     if (hydratedKeyRef.current !== `${activeBook.id}:${todayKey}`) return;
 
-    if (activeQueue.length === 0) {
+    const hasProgress =
+      sessionDone > 0 ||
+      extraQuota > 0 ||
+      hardWordIds.length > 0 ||
+      activeQueue.some((item) => item.stage > 0);
+
+    if (activeQueue.length === 0 || !hasProgress) {
       clearLearnSession(activeBook.id);
       return;
     }
@@ -301,6 +314,12 @@ export function LearnView({
     todayKey,
   ]);
 
+  // Clear stale quiz/spelling feedback when switching study mode
+  useEffect(() => {
+    setSpellResult(null);
+    setQuizResult(null);
+  }, [settings.studyMode]);
+
   const currentItem = activeQueue[0] ?? null;
   const currentCard = currentItem ? wordMap.get(currentItem.wordId) ?? null : null;
 
@@ -316,17 +335,18 @@ export function LearnView({
     if (!currentCard || settings.studyMode !== 'quiz') return [];
     const pool = bookWords.length >= 4 ? bookWords : allWords;
     return generateQuizChoices(currentCard, pool, 4);
-  }, [allWords, bookWords, currentCard?.id, currentItem?.stage, settings.studyMode]);
+  }, [allWords, bookWords, currentCard?.id, turnCounter, settings.studyMode]);
 
   useEffect(() => {
-    if (currentCard && settings.autoSpeak) {
+    if (currentCard && (settings.autoSpeak || settings.studyMode === 'listen')) {
       const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
       speakWord(firstText, settings.speechLang, settings.speechRate);
     }
   }, [
     currentCard?.id,
-    currentItem?.stage,
+    turnCounter,
     settings.autoSpeak,
+    settings.studyMode,
     settings.speechLang,
     settings.speechRate,
   ]);
@@ -370,6 +390,7 @@ export function LearnView({
         setRevealed(false);
         setSpellResult(null);
         setQuizResult(null);
+        setTurnCounter((c) => c + 1);
         return;
       }
 
@@ -408,6 +429,7 @@ export function LearnView({
         setRevealed(false);
         setSpellResult(null);
         setQuizResult(null);
+        setTurnCounter((c) => c + 1);
       } finally {
         setBusy(false);
       }
@@ -442,6 +464,8 @@ export function LearnView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
+      onNotify?.('已撤销上一步');
       return;
     }
 
@@ -458,14 +482,17 @@ export function LearnView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
+      onNotify?.('已撤销上一词');
     } finally {
       setBusy(false);
     }
-  }, [activeQueue.length, busy, drillMode, onUndoCard, undoStack]);
+  }, [activeQueue.length, busy, drillMode, onNotify, onUndoCard, undoStack]);
 
   const triggerStepWithAnim = useCallback(
     (outcome: 'remember' | 'again' | 'known_already') => {
       if (!currentCard || !currentItem || busy || exitingRef.current) return;
+      ensureAudioKeepAlive(settings.bluetoothKeepAlive);
       exitingRef.current = true;
       triggerHaptic(outcome === 'again' ? 'warning' : 'success');
       playSoundFx(outcome === 'again' ? 'again' : 'good', settings.soundEffects);
@@ -476,7 +503,7 @@ export function LearnView({
         void handleStep(outcome);
       }, 150);
     },
-    [busy, currentCard, currentItem, handleStep, settings.soundEffects]
+    [busy, currentCard, currentItem, handleStep, settings.bluetoothKeepAlive, settings.soundEffects]
   );
 
   const swipe = useSwipeCard({
@@ -509,6 +536,13 @@ export function LearnView({
         return;
       }
 
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
+        speakWord(firstText, settings.speechLang, settings.speechRate, { slow: true });
+        return;
+      }
+
       if (!revealed) {
         if (
           settings.studyMode !== 'spell' &&
@@ -516,6 +550,7 @@ export function LearnView({
           (e.code === 'Space' || e.key === 'Enter')
         ) {
           e.preventDefault();
+          ensureAudioKeepAlive(settings.bluetoothKeepAlive);
           playSoundFx('flip', settings.soundEffects);
           setRevealed(true);
         }
@@ -631,7 +666,7 @@ export function LearnView({
 
           <div className={`flashcard-deck ${activeQueue.length > 1 ? 'has-stack' : ''}`}>
             <article
-              key={`${currentCard.id}-${currentItem.stage}`}
+              key={`${currentCard.id}-${turnCounter}`}
               {...swipe.bind}
               className={`flashcard card-enter ${
                 !revealed && studyMode !== 'spell' && studyMode !== 'quiz'
@@ -656,6 +691,7 @@ export function LearnView({
                   !swipe.isDragging &&
                   !swipe.wasJustSwiped()
                 ) {
+                  ensureAudioKeepAlive(settings.bluetoothKeepAlive);
                   triggerHaptic('light');
                   playSoundFx('flip', settings.soundEffects);
                   bumpElapsed();
@@ -761,6 +797,20 @@ export function LearnView({
                   >
                     <Headphones size={28} />
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={() => {
+                      const firstText =
+                        currentCard.pronunciations[0]?.speakText || currentCard.word;
+                      speakWord(firstText, settings.speechLang, settings.speechRate, {
+                        slow: true,
+                      });
+                    }}
+                  >
+                    <Volume1 size={14} />
+                    慢速重听 (S)
+                  </button>
                   <div style={{ fontWeight: 700, fontSize: 15 }}>听发音回忆单词与词义</div>
                   <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                     点击上方喇叭播放发音，想好后点下方查看详情
@@ -781,6 +831,7 @@ export function LearnView({
               ) : (
                 <SpellingPrompt
                   card={currentCard}
+                  resetKey={turnCounter}
                   speechLang={settings.speechLang}
                   speechRate={settings.speechRate}
                   soundEffects={settings.soundEffects}
@@ -830,6 +881,7 @@ export function LearnView({
                   className="btn btn-learn"
                   style={{ width: '100%', minHeight: 48 }}
                   onClick={() => {
+                    ensureAudioKeepAlive(settings.bluetoothKeepAlive);
                     triggerHaptic('light');
                     playSoundFx('flip', settings.soundEffects);
                     bumpElapsed();
@@ -895,7 +947,7 @@ export function LearnView({
 
           {!zenMode && (
             <div className="kbd-hint">
-              快捷键：空格 显示详情 · 1 没记住 · 2 / Enter 记住了 · 3 已熟知 · A-D 四选一 · R 发音 · Z 撤销
+              快捷键：空格 显示详情 · 1 没记住 · 2 / Enter 记住了 · 3 已熟知 · A-D 四选一 · R 发音 · S 慢读 · Z 撤销
             </div>
           )}
         </>

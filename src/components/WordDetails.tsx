@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowUpRight, Eye, EyeOff, Volume2 } from 'lucide-react';
+import { ArrowUpRight, Eye, EyeOff, Volume1, Volume2 } from 'lucide-react';
 import type { WordCard } from '../types/models';
 import { speakWord } from '../utils/speech';
 
@@ -14,6 +14,8 @@ export function PronunciationRow({
   speechLang,
   speechRate,
 }: PronunciationRowProps) {
+  const [pulseKey, setPulseKey] = useState<string | null>(null);
+
   const items =
     card.pronunciations.length > 0
       ? card.pronunciations
@@ -21,19 +23,41 @@ export function PronunciationRow({
       ? [{ phonetic: card.phonetic }]
       : [];
 
+  const firstSpeakText = items[0]?.speakText || card.word;
+
+  const triggerSpeak = (text: string, key: string, slow: boolean = false) => {
+    setPulseKey(key);
+    speakWord(text, speechLang, speechRate, { slow });
+    window.setTimeout(() => {
+      setPulseKey((cur) => (cur === key ? null : cur));
+    }, 650);
+  };
+
   if (items.length === 0) {
     return (
       <div className="word-phonetic-row">
         <button
           type="button"
-          className="speak-btn"
+          className={`speak-btn ${pulseKey === 'default' ? 'speaking' : ''}`}
           onClick={(e) => {
             e.stopPropagation();
-            speakWord(card.word, speechLang, speechRate);
+            triggerSpeak(card.word, 'default', false);
           }}
         >
           <Volume2 size={15} />
           发音
+        </button>
+        <button
+          type="button"
+          className={`speak-btn slow-speak-btn ${pulseKey === 'slow' ? 'speaking' : ''}`}
+          title="慢速清晰朗读 (快捷键 S)"
+          onClick={(e) => {
+            e.stopPropagation();
+            triggerSpeak(card.word, 'slow', true);
+          }}
+        >
+          <Volume1 size={14} />
+          慢读
         </button>
       </div>
     );
@@ -43,19 +67,20 @@ export function PronunciationRow({
     <div className="pron-list">
       {items.map((item, idx) => {
         const textToSpeak = item.speakText || card.word;
+        const key = `${item.pos ?? 'p'}-${idx}`;
         const tooltip =
           item.speakText && item.speakText !== card.word
             ? `点击听${item.pos ?? ''}重音发音：${item.speakText}`
-            : `点击朗读 ${card.word}`;
+            : `点击朗读 ${card.word} (快捷键 R)`;
         return (
           <button
-            key={`${item.pos ?? 'p'}-${idx}`}
+            key={key}
             type="button"
-            className="pron-pill"
+            className={`pron-pill ${pulseKey === key ? 'speaking' : ''}`}
             title={tooltip}
             onClick={(e) => {
               e.stopPropagation();
-              speakWord(textToSpeak, speechLang, speechRate);
+              triggerSpeak(textToSpeak, key, false);
             }}
           >
             {item.pos && <span className="pron-pos">{item.pos}</span>}
@@ -64,6 +89,18 @@ export function PronunciationRow({
           </button>
         );
       })}
+      <button
+        type="button"
+        className={`pron-pill slow-speak-btn ${pulseKey === 'slow' ? 'speaking' : ''}`}
+        title="慢速清晰跟读 (快捷键 S)"
+        onClick={(e) => {
+          e.stopPropagation();
+          triggerSpeak(firstSpeakText, 'slow', true);
+        }}
+      >
+        <Volume1 size={14} />
+        <span>慢读</span>
+      </button>
     </div>
   );
 }

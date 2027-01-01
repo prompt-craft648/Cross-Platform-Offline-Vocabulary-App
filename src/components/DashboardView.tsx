@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Award,
   BookOpen,
@@ -78,6 +78,10 @@ export function DashboardView({
   onOpenImport,
 }: DashboardViewProps) {
   const [selectedHeatDate, setSelectedHeatDate] = useState<string>(todayKey);
+
+  useEffect(() => {
+    setSelectedHeatDate(todayKey);
+  }, [todayKey]);
 
   const activeBook = books.find((b) => b.id === settings.activeBookId) ?? books[0] ?? null;
   const activeBookWords = activeBook

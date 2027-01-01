@@ -101,6 +101,9 @@ export interface AppSettings {
   autoSpeak: boolean;
   speechLang: 'en-US' | 'en-GB';
   speechRate: number;
+  speechVoiceURI: string;
+  bluetoothKeepAlive: boolean;
+  bluetoothPreRollMs: number;
   theme: ThemeMode;
   studyMode: StudyMode;
   learnOrder: LearnOrder;
@@ -130,7 +133,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showChineseFirst: true,
   autoSpeak: false,
   speechLang: 'en-US',
-  speechRate: 1.0,
+  speechRate: 0.95,
+  speechVoiceURI: '',
+  bluetoothKeepAlive: true,
+  bluetoothPreRollMs: 350,
   theme: 'system',
   studyMode: 'en-to-zh',
   learnOrder: 'sequential',

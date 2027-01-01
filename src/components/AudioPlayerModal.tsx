@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { isDueForReview, isHardWord } from '../core/srs';
 import type { AppSettings, WordBook, WordCard } from '../types/models';
+import { ensureAudioKeepAlive, stopAudioKeepAlive } from '../utils/audioKeepAlive';
 import {
   isSpeechSupported,
   speakUtteranceAsync,
@@ -254,11 +255,12 @@ export function AudioPlayerModal({
     wordRepeats,
   ]);
 
-  // Stop speech when closing
+  // Stop speech & keep-alive when closing
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
       stopSpeaking();
+      stopAudioKeepAlive();
     };
   }, []);
 
@@ -438,7 +440,17 @@ export function AudioPlayerModal({
             type="button"
             className="walkman-play-main"
             disabled={!ttsOk || playlist.length === 0}
-            onClick={() => setPlaying((p) => !p)}
+            onClick={() => {
+              setPlaying((p) => {
+                const next = !p;
+                if (next) {
+                  ensureAudioKeepAlive(settings.bluetoothKeepAlive);
+                } else {
+                  stopAudioKeepAlive();
+                }
+                return next;
+              });
+            }}
             aria-label={playing ? '暂停' : '开始播放'}
           >
             {playing ? <Pause size={24} /> : <Play size={24} style={{ marginLeft: 2 }} />}

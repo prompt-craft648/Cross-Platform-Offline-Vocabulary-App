@@ -8,6 +8,7 @@ import {
   RotateCw,
   Star,
   Undo2,
+  Volume1,
 } from 'lucide-react';
 import {
   applyReviewRating,
@@ -31,6 +32,7 @@ import {
   loadReviewSession,
   saveReviewSession,
 } from '../utils/sessionStore';
+import { ensureAudioKeepAlive } from '../utils/audioKeepAlive';
 import { triggerHaptic } from '../utils/haptics';
 import { playSoundFx } from '../utils/soundFx';
 import { speakWord } from '../utils/speech';
@@ -69,6 +71,7 @@ interface ReviewViewProps {
   onEditWord: (card: WordCard) => void;
   onLookupWord: (word: string) => void;
   onChangeStudyMode: (mode: StudyMode) => void;
+  onNotify?: (msg: string) => void;
   onGoToLearn: () => void;
 }
 
@@ -95,6 +98,7 @@ export function ReviewView({
   onEditWord,
   onLookupWord,
   onChangeStudyMode,
+  onNotify,
   onGoToLearn,
 }: ReviewViewProps) {
   const [scope, setScope] = useState<'all' | 'book' | 'hard'>(
@@ -114,6 +118,7 @@ export function ReviewView({
   const [revealed, setRevealed] = useState(false);
   const [spellResult, setSpellResult] = useState<SpellingCheckResult | null>(null);
   const [quizResult, setQuizResult] = useState<QuizCheckResult | null>(null);
+  const [turnCounter, setTurnCounter] = useState(0);
   const [undoStack, setUndoStack] = useState<ReviewUndoEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [exitAnim, setExitAnim] = useState<'good' | 'again' | 'fuzzy' | null>(null);
@@ -126,6 +131,12 @@ export function ReviewView({
       setScope(initialScope);
     }
   }, [initialScope]);
+
+  useEffect(() => {
+    if (scope === 'book' && !activeBook) {
+      setScope('all');
+    }
+  }, [activeBook, scope]);
 
   const wordMap = useMemo(
     () => new Map(allWords.map((w) => [w.id, w])),
@@ -246,11 +257,17 @@ export function ReviewView({
     [queueIds, wordMap]
   );
 
-  // Persist active review session
+  // Persist active review session only once progress exists
   useEffect(() => {
     if (hydratedKeyRef.current !== `${scope}:${bookKey ?? 'none'}:${todayKey}`) return;
 
-    if (activeQueue.length === 0) {
+    const hasProgress =
+      sessionDone > 0 ||
+      requeuedIds.length > 0 ||
+      missedWordIds.length > 0 ||
+      extraReviewQuota > 0;
+
+    if (activeQueue.length === 0 || !hasProgress) {
       clearReviewSession(scope, bookKey);
       return;
     }
@@ -270,6 +287,7 @@ export function ReviewView({
     activeQueue,
     bookKey,
     elapsedMs,
+    extraReviewQuota,
     missedWordIds,
     requeuedIds,
     scope,
@@ -277,6 +295,11 @@ export function ReviewView({
     sessionTotal,
     todayKey,
   ]);
+
+  useEffect(() => {
+    setSpellResult(null);
+    setQuizResult(null);
+  }, [settings.studyMode]);
 
   const currentCard = activeQueue.length > 0 ? wordMap.get(activeQueue[0]) ?? null : null;
   const isRetryPass = currentCard ? requeuedIds.includes(currentCard.id) : false;
@@ -293,14 +316,21 @@ export function ReviewView({
   const quizChoices = useMemo(() => {
     if (!currentCard || settings.studyMode !== 'quiz') return [];
     return generateQuizChoices(currentCard, allWords, 4);
-  }, [allWords, currentCard?.id, isRetryPass, settings.studyMode]);
+  }, [allWords, currentCard?.id, turnCounter, settings.studyMode]);
 
   useEffect(() => {
-    if (currentCard && settings.autoSpeak) {
+    if (currentCard && (settings.autoSpeak || settings.studyMode === 'listen')) {
       const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
       speakWord(firstText, settings.speechLang, settings.speechRate);
     }
-  }, [currentCard?.id, settings.autoSpeak, settings.speechLang, settings.speechRate]);
+  }, [
+    currentCard?.id,
+    turnCounter,
+    settings.autoSpeak,
+    settings.studyMode,
+    settings.speechLang,
+    settings.speechRate,
+  ]);
 
   const startDrillMissed = useCallback(
     (ids: string[]) => {
@@ -318,6 +348,7 @@ export function ReviewView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
       setUndoStack([]);
     },
     [wordMap]
@@ -357,6 +388,7 @@ export function ReviewView({
           setRevealed(false);
           setSpellResult(null);
           setQuizResult(null);
+          setTurnCounter((c) => c + 1);
         } else {
           const insertAt = Math.min(3, rest.length);
           setUndoStack((prev) => [
@@ -378,6 +410,7 @@ export function ReviewView({
           setRevealed(false);
           setSpellResult(null);
           setQuizResult(null);
+          setTurnCounter((c) => c + 1);
         }
         return;
       }
@@ -431,6 +464,7 @@ export function ReviewView({
         setRevealed(false);
         setSpellResult(null);
         setQuizResult(null);
+        setTurnCounter((c) => c + 1);
       } finally {
         setBusy(false);
       }
@@ -477,14 +511,17 @@ export function ReviewView({
       setRevealed(false);
       setSpellResult(null);
       setQuizResult(null);
+      setTurnCounter((c) => c + 1);
+      onNotify?.('已撤销上一词');
     } finally {
       setBusy(false);
     }
-  }, [busy, onUndoCard, undoStack]);
+  }, [busy, onNotify, onUndoCard, undoStack]);
 
   const triggerRatingWithAnim = useCallback(
     (rating: ReviewRating) => {
       if (!currentCard || busy || exitingRef.current) return;
+      ensureAudioKeepAlive(settings.bluetoothKeepAlive);
       exitingRef.current = true;
       triggerHaptic(rating === 'known' ? 'success' : 'warning');
       playSoundFx(
@@ -498,7 +535,7 @@ export function ReviewView({
         void handleRating(rating);
       }, 150);
     },
-    [busy, currentCard, handleRating, settings.soundEffects]
+    [busy, currentCard, handleRating, settings.bluetoothKeepAlive, settings.soundEffects]
   );
 
   const swipe = useSwipeCard({
@@ -530,6 +567,13 @@ export function ReviewView({
         return;
       }
 
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        const firstText = currentCard.pronunciations[0]?.speakText || currentCard.word;
+        speakWord(firstText, settings.speechLang, settings.speechRate, { slow: true });
+        return;
+      }
+
       if (!revealed) {
         if (
           settings.studyMode !== 'spell' &&
@@ -537,6 +581,7 @@ export function ReviewView({
           (e.code === 'Space' || e.key === 'Enter')
         ) {
           e.preventDefault();
+          ensureAudioKeepAlive(settings.bluetoothKeepAlive);
           playSoundFx('flip', settings.soundEffects);
           setRevealed(true);
         }
@@ -670,7 +715,7 @@ export function ReviewView({
 
           <div className={`flashcard-deck ${activeQueue.length > 1 ? 'has-stack' : ''}`}>
             <article
-              key={`${currentCard.id}-${isRetryPass ? 'retry' : 'first'}`}
+              key={`${currentCard.id}-${turnCounter}`}
               {...swipe.bind}
               className={`flashcard card-enter ${
                 !revealed && studyMode !== 'spell' && studyMode !== 'quiz'
@@ -695,6 +740,7 @@ export function ReviewView({
                   !swipe.isDragging &&
                   !swipe.wasJustSwiped()
                 ) {
+                  ensureAudioKeepAlive(settings.bluetoothKeepAlive);
                   triggerHaptic('light');
                   playSoundFx('flip', settings.soundEffects);
                   bumpElapsed();
@@ -783,6 +829,20 @@ export function ReviewView({
                   >
                     <Headphones size={28} />
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={() => {
+                      const firstText =
+                        currentCard.pronunciations[0]?.speakText || currentCard.word;
+                      speakWord(firstText, settings.speechLang, settings.speechRate, {
+                        slow: true,
+                      });
+                    }}
+                  >
+                    <Volume1 size={14} />
+                    慢速重听 (S)
+                  </button>
                   <div style={{ fontWeight: 700, fontSize: 15 }}>听发音回忆单词与词义</div>
                   <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                     点击上方喇叭播放发音，想好后点下方查看详情
@@ -803,6 +863,7 @@ export function ReviewView({
               ) : (
                 <SpellingPrompt
                   card={currentCard}
+                  resetKey={turnCounter}
                   speechLang={settings.speechLang}
                   speechRate={settings.speechRate}
                   soundEffects={settings.soundEffects}
@@ -851,6 +912,7 @@ export function ReviewView({
                   className="btn btn-review"
                   style={{ width: '100%', minHeight: 48 }}
                   onClick={() => {
+                    ensureAudioKeepAlive(settings.bluetoothKeepAlive);
                     triggerHaptic('light');
                     playSoundFx('flip', settings.soundEffects);
                     bumpElapsed();
@@ -911,7 +973,7 @@ export function ReviewView({
 
           {!zenMode && (
             <div className="kbd-hint">
-              快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · A-D 四选一 · R 发音 · Z 撤销
+              快捷键：空格 显示详情 · 1 忘记 · 2 模糊 · 3 / Enter 认识 · A-D 四选一 · R 发音 · S 慢读 · Z 撤销
             </div>
           )}
         </>

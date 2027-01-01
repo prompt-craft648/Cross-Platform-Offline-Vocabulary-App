@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Bluetooth,
   ClipboardCopy,
   ClipboardPaste,
   Download,
@@ -7,6 +8,7 @@ import {
   ShieldCheck,
   Smartphone,
   Upload,
+  Volume1,
   Volume2,
 } from 'lucide-react';
 import { getIntervalSequencePreview, getLearnGapPreview } from '../core/srs';
@@ -31,8 +33,10 @@ import { playSoundFx } from '../utils/soundFx';
 import {
   getSpeechVoiceStatus,
   isSpeechSupported,
+  listRankedEnglishVoices,
   speakWord,
   subscribeVoicesChanged,
+  type RankedVoiceOption,
 } from '../utils/speech';
 
 function formatBytes(bytes: number | null): string {
@@ -82,16 +86,21 @@ export function SettingsView({
   const [showPasteBackup, setShowPasteBackup] = useState(false);
   const [backupDraft, setBackupDraft] = useState('');
   const [voiceStatus, setVoiceStatus] = useState(() =>
-    getSpeechVoiceStatus(settings.speechLang)
+    getSpeechVoiceStatus(settings.speechLang, settings.speechVoiceURI)
+  );
+  const [rankedVoices, setRankedVoices] = useState<RankedVoiceOption[]>(() =>
+    listRankedEnglishVoices(settings.speechLang)
   );
   const [storageInfo, setStorageInfo] = useState<StoragePersistenceInfo | null>(null);
 
   useEffect(() => {
-    setVoiceStatus(getSpeechVoiceStatus(settings.speechLang));
-    return subscribeVoicesChanged(() => {
-      setVoiceStatus(getSpeechVoiceStatus(settings.speechLang));
-    });
-  }, [settings.speechLang]);
+    const syncVoices = () => {
+      setVoiceStatus(getSpeechVoiceStatus(settings.speechLang, settings.speechVoiceURI));
+      setRankedVoices(listRankedEnglishVoices(settings.speechLang));
+    };
+    syncVoices();
+    return subscribeVoicesChanged(syncVoices);
+  }, [settings.speechLang, settings.speechVoiceURI]);
 
   useEffect(() => {
     void getStorageStatus().then(setStorageInfo);
@@ -402,26 +411,55 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Offline TTS */}
+      {/* Pronunciation & Bluetooth Optimization */}
       <section className="card stack-md">
-        <div className="row-between">
-          <div style={{ fontWeight: 800, fontSize: 17 }}>系统离线发音（TTS）</div>
-          <button
-            type="button"
-            className="btn btn-sm btn-subtle"
-            disabled={!ttsOk}
-            onClick={() =>
-              speakWord('Resilient', settings.speechLang, settings.speechRate)
-            }
-          >
-            <Volume2 size={14} />
-            测试发音
-          </button>
+        <div className="row-between" style={{ flexWrap: 'wrap' }}>
+          <div style={{ fontWeight: 800, fontSize: 17 }}>清晰发音与蓝牙耳机防吞字优化</div>
+          <div className="row-wrap" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-learn"
+              disabled={!ttsOk}
+              onClick={() =>
+                speakWord('Resilient', settings.speechLang, settings.speechRate)
+              }
+            >
+              <Volume2 size={14} />
+              试听单词
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-subtle"
+              disabled={!ttsOk}
+              onClick={() =>
+                speakWord('Resilient', settings.speechLang, settings.speechRate, {
+                  slow: true,
+                })
+              }
+            >
+              <Volume1 size={14} />
+              慢读
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-subtle"
+              disabled={!ttsOk}
+              onClick={() =>
+                speakWord(
+                  'Consistent daily review builds lasting memory.',
+                  settings.speechLang,
+                  settings.speechRate
+                )
+              }
+            >
+              试听例句
+            </button>
+          </div>
         </div>
 
         {!ttsOk && (
           <div style={{ fontSize: 13, color: 'var(--warn)' }}>
-            当前浏览器暂不支持 Web Speech 离线发音接口。
+            当前浏览器暂不支持 Web Speech 发音接口。
           </div>
         )}
 
@@ -437,6 +475,7 @@ export function SettingsView({
               onChange={(e) =>
                 void onUpdateSettings({
                   speechLang: e.target.value as 'en-US' | 'en-GB',
+                  speechVoiceURI: '',
                 })
               }
             >
@@ -447,14 +486,14 @@ export function SettingsView({
 
           <div>
             <label className="field-label" htmlFor="tts-rate">
-              语速：{settings.speechRate.toFixed(1)}x
+              语速：{settings.speechRate.toFixed(2)}x（推荐 0.90–0.95x 更清晰）
             </label>
             <input
               id="tts-rate"
               type="range"
-              min="0.7"
+              min="0.6"
               max="1.3"
-              step="0.1"
+              step="0.05"
               value={settings.speechRate}
               onChange={(e) =>
                 void onUpdateSettings({ speechRate: Number(e.target.value) })
@@ -463,6 +502,47 @@ export function SettingsView({
             />
           </div>
         </div>
+
+        {ttsOk && (
+          <div>
+            <label className="field-label" htmlFor="tts-voice-select">
+              发音人声选择（已按清晰度自动排序，告别机械音）
+            </label>
+            <select
+              id="tts-voice-select"
+              className="select"
+              value={settings.speechVoiceURI}
+              onChange={(e) => {
+                const uri = e.target.value;
+                void onUpdateSettings({ speechVoiceURI: uri });
+                speakWord('Resilient', settings.speechLang, settings.speechRate, {
+                  voiceURI: uri,
+                });
+              }}
+            >
+              <option value="">
+                自动挑选最佳清晰人声（推荐
+                {voiceStatus.selectedName ? ` · 当前：${voiceStatus.selectedName}` : ''}）
+              </option>
+              {rankedVoices.map((v) => {
+                const tag =
+                  v.tier === 'natural'
+                    ? '★自然高清'
+                    : v.tier === 'clear'
+                    ? '清晰'
+                    : v.tier === 'robotic'
+                    ? '不推荐'
+                    : '标准';
+                const mode = v.localService ? '离线' : '联网';
+                return (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    [{tag} · {mode}] {v.name} ({v.lang})
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        )}
 
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 14 }}>
           <input
@@ -473,17 +553,94 @@ export function SettingsView({
           展示新卡片时自动朗读单词
         </label>
 
+        {/* Bluetooth Anti-Clipping Panel */}
+        <div className="voice-guide-box stack-sm">
+          <div className="row-between" style={{ flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 13 }}>
+              <Bluetooth size={15} color="var(--review)" />
+              <span>蓝牙耳机防吞字 / 音频保活保护</span>
+            </div>
+            <span className={`pill ${settings.bluetoothKeepAlive ? 'pill-ok' : ''}`}>
+              {settings.bluetoothKeepAlive ? '已开启' : '已关闭'}
+            </span>
+          </div>
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={settings.bluetoothKeepAlive}
+              onChange={(e) =>
+                void onUpdateSettings({ bluetoothKeepAlive: e.target.checked })
+              }
+            />
+            开启蓝牙声道保活（解决蓝牙耳机开头听不到、连续放才响的问题）
+          </label>
+
+          {settings.bluetoothKeepAlive && (
+            <div className="form-grid-2" style={{ alignItems: 'end' }}>
+              <div>
+                <label className="field-label" htmlFor="bt-preroll">
+                  蓝牙冷启动唤醒缓冲（仅首词休眠唤醒时触发，连续听 0 延迟）
+                </label>
+                <select
+                  id="bt-preroll"
+                  className="select"
+                  value={String(settings.bluetoothPreRollMs)}
+                  onChange={(e) =>
+                    void onUpdateSettings({ bluetoothPreRollMs: Number(e.target.value) })
+                  }
+                >
+                  <option value="0">0 ms（仅保活，不额外等待）</option>
+                  <option value="250">250 ms（轻度唤醒，适合新款耳机）</option>
+                  <option value="350">350 ms（推荐，绝大多数蓝牙耳机首字清晰）</option>
+                  <option value="500">500 ms（强力唤醒，适合唤醒慢的老款蓝牙）</option>
+                </select>
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                原理：背词时维持人耳不可闻的超低电平声道唤醒，避免蓝牙休眠吃掉开头音节；切后台或空闲 90 秒后自动休眠，不耗电。
+              </div>
+            </div>
+          )}
+        </div>
+
         {ttsOk && (
-          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-            语音包状态：
-            {voiceStatus.voiceCount > 0
-              ? `已检测到 ${voiceStatus.voiceCount} 个英文语音${
-                  voiceStatus.selectedName ? `（当前选用：${voiceStatus.selectedName}）` : ''
-                }${voiceStatus.hasLocalVoice ? ' · 支持离线本地语音' : ''}`
-              : '系统正在加载语音引擎，点击「测试发音」可唤醒语音包'}
-            {settings.autoSpeak && ' · 提示：部分手机浏览器需手动点一次喇叭解锁自动朗读。'}
+          <div className="voice-status-row">
+            <span>
+              当前生效语音：
+              <strong>{voiceStatus.selectedName || '等待系统加载（点击试听可唤醒）'}</strong>
+            </span>
+            {voiceStatus.selectedName && (
+              <span
+                className={`pill ${
+                  voiceStatus.selectedTier === 'natural'
+                    ? 'pill-ok'
+                    : voiceStatus.selectedTier === 'robotic'
+                    ? 'pill-warn'
+                    : 'pill-learn'
+                }`}
+              >
+                {voiceStatus.selectedTier === 'natural'
+                  ? '自然清晰人声'
+                  : voiceStatus.selectedTier === 'clear'
+                  ? '清晰人声'
+                  : voiceStatus.selectedTier === 'robotic'
+                  ? '机械音 · 建议切换下方语音'
+                  : '系统标准语音'}
+                {voiceStatus.selectedIsLocal ? ' · 离线可用' : ' · 断网自动切本地'}
+              </span>
+            )}
           </div>
         )}
+
+        <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.6 }}>
+          <strong>如何获得接近真人的高清发音：</strong>
+          <br />
+          • <strong>Windows 电脑：</strong>优先用 <strong>Microsoft Edge</strong> 打开（免费自带 <code>Aria / Jenny / Guy / Sonia Natural</code> 神经网络真人语音，音质远胜系统默认 David 机械音）。
+          <br />
+          • <strong>iPhone / iPad：</strong>系统「设置 → 辅助功能 → 朗读内容 → 语音 → 英语」下载 <strong>增强版 / 优化版</strong>（如 Ava / Zoe / Samantha），下载后 100% 离线且极清晰。
+          <br />
+          • <strong>安卓手机：</strong>系统设置搜索「文字转语音 (TTS)」→ 选用 Google 语音服务并下载离线英文高清语音包。
+        </div>
       </section>
 
       {/* Backup & Restore */}
