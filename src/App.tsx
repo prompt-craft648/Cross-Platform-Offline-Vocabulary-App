@@ -824,6 +824,16 @@ export function App() {
 
   const anyModalOpen = showImport || showSearch || showAudio || editingWord !== null;
 
+  // Lock background page scroll while any modal overlay is open
+  useEffect(() => {
+    if (!anyModalOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [anyModalOpen]);
+
   if (loading) {
     return (
       <div
@@ -842,24 +852,25 @@ export function App() {
   }
 
   return (
-    <Layout
-      activeTab={activeTab}
-      onChangeTab={(tab) => {
-        if (tab !== 'review') setReviewInitialScope(undefined);
-        setActiveTab(tab);
-      }}
-      learnBadge={learnBadge}
-      reviewBadge={reviewBadge}
-      activeBookName={activeBook?.name ?? ''}
-      onOpenSearch={() => {
-        setSearchInitialQuery('');
-        setShowSearch(true);
-      }}
-      onOpenAudio={() => {
-        setCustomAudioList(null);
-        setShowAudio(true);
-      }}
-    >
+    <>
+      <Layout
+        activeTab={activeTab}
+        onChangeTab={(tab) => {
+          if (tab !== 'review') setReviewInitialScope(undefined);
+          setActiveTab(tab);
+        }}
+        learnBadge={learnBadge}
+        reviewBadge={reviewBadge}
+        activeBookName={activeBook?.name ?? ''}
+        onOpenSearch={() => {
+          setSearchInitialQuery('');
+          setShowSearch(true);
+        }}
+        onOpenAudio={() => {
+          setCustomAudioList(null);
+          setShowAudio(true);
+        }}
+      >
       {activeTab === 'home' && (
         <DashboardView
           books={books}
@@ -977,6 +988,7 @@ export function App() {
           onImportBackupText={handleImportBackupText}
         />
       )}
+      </Layout>
 
       {showImport && (
         <ImportModal
@@ -1057,7 +1069,7 @@ export function App() {
       )}
 
       {toast && <div className="toast">{toast}</div>}
-    </Layout>
+    </>
   );
 }
 
