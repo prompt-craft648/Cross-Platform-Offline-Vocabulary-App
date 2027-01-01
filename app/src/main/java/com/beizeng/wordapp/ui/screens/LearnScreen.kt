@@ -1,10 +1,13 @@
 package com.beizeng.wordapp.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -13,7 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -78,8 +80,13 @@ fun LearnScreen(
     var celebrateKey by remember { mutableIntStateOf(0) }
     var detailJumpCard by remember { mutableStateOf<WordCard?>(null) }
 
+    DisposableEffect(Unit) {
+        onDispose { speechEngine.stopAll() }
+    }
+
     LaunchedEffect(state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
         if (!state.ready) return@LaunchedEffect
+        speechEngine.stopAll()
         val targetCards = if (drillWordIds != null) {
             drillWordIds!!.mapNotNull { wordMap[it] }
         } else {
@@ -112,7 +119,7 @@ fun LearnScreen(
         } else emptyList()
     }
 
-    LaunchedEffect(currentCard?.id, currentItem?.stage, cardStepCounter, studyMode) {
+    LaunchedEffect(currentCard?.id, cardStepCounter, studyMode) {
         cardShownAt = System.currentTimeMillis()
         revealed = false
         pickedQuizWord = null
@@ -130,6 +137,9 @@ fun LearnScreen(
 
     fun handleLearnOutcome(outcome: LearnOutcome) {
         val card = currentCard ?: return
+        // Immediately stop any previous word/sentence playback so new card never bleeds or gets skipped
+        speechEngine.stopAll()
+
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.advanceLearnQueue(
             queue = queue,
@@ -180,20 +190,23 @@ fun LearnScreen(
 
     fun handleUndo() {
         val last = undoStack.lastOrNull() ?: return
+        speechEngine.stopAll()
         undoStack = undoStack.dropLast(1)
         if (last.graduated && last.previousCard != null) {
             onUndoLearnGraduation(last.previousCard, last.studySecondsDelta)
             completedCount = max(0, completedCount - 1)
         }
+        revealed = false
+        pickedQuizWord = null
+        typedSpelling = ""
         cardStepCounter++
         queue = last.previousQueue
-        revealed = false
         onShowToast("已撤销上一步")
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Minimalist single-row top header (replaces bulky AppBar + mode row!)
+            // Compact single-row top bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -244,29 +257,25 @@ fun LearnScreen(
                 }
             }
 
-            // Ultra-thin 3dp progress hairline
             if (initialSessionCount > 0) {
                 val frac = (completedCount.toFloat() / initialSessionCount).coerceIn(0f, 1f)
                 LinearProgressIndicator(
                     progress = { frac },
                     color = palette.learn,
                     trackColor = palette.border.copy(alpha = 0.5f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp),
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
                 )
             }
 
-            // Scrollable Card Viewport
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (currentCard == null) {
+            if (currentCard == null) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                    verticalArrangement = Arrangement.Center,
+                ) {
                     val elapsedTotal = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt().coerceAtLeast(1)
                     val missedCards = missedWordIds.mapNotNull { wordMap[it] }
                     val hasMoreUnseen = state.unseenActiveCount > 0
@@ -322,211 +331,235 @@ fun LearnScreen(
                             extraBatchActions = extras,
                         )
                     }
-                } else {
-                    val stage = currentItem?.stage ?: 0
-                    val totalStages = max(1, settings.learnRepeats)
+                }
+            } else {
+                val stage = currentItem?.stage ?: 0
+                val totalStages = max(1, settings.learnRepeats)
 
-                    // Compact stage dots
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        for (s in 0 until totalStages) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(horizontal = 3.dp)
-                                    .size(if (s == stage) 8.dp else 6.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            s < stage -> palette.ok
-                                            s == stage -> palette.learn
-                                            else -> palette.border
-                                        }
-                                    )
-                            )
-                        }
-                    }
-
-                    // Smooth physics swipe card (keyed by cardStepCounter, NOT revealed, so flip never re-animates!)
+                // FIXED FULL-HEIGHT CARD DECK — exact same frame before & after reveal!
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
                     SwipeableStudyCard(
                         cardKey = "${currentCard.id}-$cardStepCounter",
-                        swipeEnabled = revealed,
+                        swipeEnabled = true, // Always swipeable, front AND back!
+                        hasNextCard = queue.size > 1,
                         leftLabel = "还没记住",
                         rightLabel = "记住了",
                         onSwipeLeft = { handleLearnOutcome(LearnOutcome.AGAIN) },
                         onSwipeRight = { handleLearnOutcome(LearnOutcome.REMEMBER) },
                     ) {
-                        CardMetaBar(
-                            card = currentCard,
-                            statusLabel = "${state.activeBook?.name.orEmpty()} · 第 ${stage + 1}/$totalStages 轮",
-                            statusColor = palette.learn,
-                            statusSoft = palette.learnSoft,
-                            onToggleStar = { onToggleStar(currentCard) },
-                            onSaveNote = { onSaveNote(currentCard, it) },
-                            onEditCard = { onEditCard(currentCard) },
-                        )
-
-                        Spacer(Modifier.height(16.dp))
-
-                        val showWordFront = revealed || studyMode == StudyMode.EN_TO_ZH || studyMode == StudyMode.QUIZ
-                        if (showWordFront) {
-                            Text(
-                                text = currentCard.word,
-                                style = MaterialTheme.typography.displaySmall,
-                                color = palette.text,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            PhoneticPillsRow(
-                                card = currentCard,
-                                speechEngine = speechEngine,
-                                speechLang = settings.speechLang,
-                            )
-                        }
-
-                        Spacer(Modifier.height(18.dp))
-
-                        if (!revealed) {
-                            when (studyMode) {
-                                StudyMode.EN_TO_ZH -> {
-                                    Button(
-                                        onClick = {
+                        val tapToRevealEnabled = !revealed && (studyMode == StudyMode.EN_TO_ZH || studyMode == StudyMode.ZH_TO_EN)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(
+                                    if (tapToRevealEnabled) {
+                                        Modifier.clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) {
                                             revealed = true
                                             speechEngine.playChime("flip")
-                                        },
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
-                                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                                    ) {
-                                        Text("查看释义与例句")
-                                    }
-                                }
-                                StudyMode.ZH_TO_EN -> {
-                                    Text(
-                                        text = currentCard.meaning,
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        color = palette.text,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Button(
-                                        onClick = {
-                                            revealed = true
-                                            speechEngine.playChime("flip")
-                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
-                                        },
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
-                                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                                    ) {
-                                        Text("显示英文与发音")
-                                    }
-                                }
-                                StudyMode.QUIZ -> {
-                                    QuizPromptBlock(
-                                        choices = quizChoices,
-                                        isListenMode = false,
-                                        onPick = { opt ->
-                                            pickedQuizWord = opt
-                                            revealed = true
-                                            speechEngine.playChime(if (opt.id == currentCard.id) "good" else "again")
-                                        },
-                                    )
-                                }
-                                StudyMode.LISTEN -> {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                                    ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            FilledIconButton(
-                                                onClick = {
-                                                    speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
-                                                },
-                                                modifier = Modifier.size(60.dp),
-                                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.learn),
-                                            ) {
-                                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = Color.White, modifier = Modifier.size(28.dp))
+                                            if (studyMode == StudyMode.ZH_TO_EN) {
+                                                speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
                                             }
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull(), slow = true)
-                                                },
-                                                shape = RoundedCornerShape(999.dp),
-                                            ) { Text("慢读") }
                                         }
-                                        QuizPromptBlock(
-                                            choices = quizChoices,
-                                            isListenMode = true,
-                                            onPick = { opt ->
-                                                pickedQuizWord = opt
-                                                revealed = true
-                                                speechEngine.playChime(if (opt.id == currentCard.id) "good" else "again")
-                                            },
+                                    } else Modifier
+                                )
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                        ) {
+                            CardMetaBar(
+                                card = currentCard,
+                                statusLabel = "第 ${stage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
+                                statusColor = palette.learn,
+                                statusSoft = palette.learnSoft,
+                                onToggleStar = { onToggleStar(currentCard) },
+                                onSaveNote = { onSaveNote(currentCard, it) },
+                                onEditCard = { onEditCard(currentCard) },
+                            )
+
+                            // Smooth in-card transition (outer full-height card NEVER resizes!)
+                            AnimatedContent(
+                                targetState = revealed,
+                                transitionSpec = {
+                                    fadeIn(tween(180)) togetherWith fadeOut(tween(110))
+                                },
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                label = "learn_card_face",
+                            ) { isRevealed ->
+                                if (!isRevealed) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState()),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        when (studyMode) {
+                                            StudyMode.EN_TO_ZH -> {
+                                                Text(
+                                                    text = currentCard.word,
+                                                    style = MaterialTheme.typography.displaySmall,
+                                                    color = palette.text,
+                                                    textAlign = TextAlign.Center,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                                Spacer(Modifier.height(14.dp))
+                                                PhoneticPillsRow(
+                                                    card = currentCard,
+                                                    speechEngine = speechEngine,
+                                                    speechLang = settings.speechLang,
+                                                )
+                                                Spacer(Modifier.height(36.dp))
+                                                Text(
+                                                    text = "点卡片看释义 · 左右滑直接切词",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.muted.copy(alpha = 0.7f),
+                                                )
+                                            }
+                                            StudyMode.ZH_TO_EN -> {
+                                                Text(
+                                                    text = currentCard.meaning,
+                                                    style = MaterialTheme.typography.headlineSmall,
+                                                    color = palette.text,
+                                                    textAlign = TextAlign.Center,
+                                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                                )
+                                                Spacer(Modifier.height(32.dp))
+                                                Text(
+                                                    text = "点卡片核对英文 · 左右滑直接切词",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.muted.copy(alpha = 0.7f),
+                                                )
+                                            }
+                                            StudyMode.QUIZ -> {
+                                                Text(
+                                                    text = currentCard.word,
+                                                    style = MaterialTheme.typography.displaySmall,
+                                                    color = palette.text,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                Spacer(Modifier.height(10.dp))
+                                                PhoneticPillsRow(
+                                                    card = currentCard,
+                                                    speechEngine = speechEngine,
+                                                    speechLang = settings.speechLang,
+                                                )
+                                                Spacer(Modifier.height(20.dp))
+                                                QuizPromptBlock(
+                                                    choices = quizChoices,
+                                                    isListenMode = false,
+                                                    onPick = { opt ->
+                                                        pickedQuizWord = opt
+                                                        revealed = true
+                                                        speechEngine.playChime(if (opt.id == currentCard.id) "good" else "again")
+                                                    },
+                                                )
+                                            }
+                                            StudyMode.LISTEN -> {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    FilledIconButton(
+                                                        onClick = {
+                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                                        },
+                                                        modifier = Modifier.size(62.dp),
+                                                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.learn),
+                                                    ) {
+                                                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = Color.White, modifier = Modifier.size(28.dp))
+                                                    }
+                                                    FilledTonalButton(
+                                                        onClick = {
+                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull(), slow = true)
+                                                        },
+                                                        shape = RoundedCornerShape(999.dp),
+                                                    ) { Text("慢读") }
+                                                }
+                                                Spacer(Modifier.height(20.dp))
+                                                QuizPromptBlock(
+                                                    choices = quizChoices,
+                                                    isListenMode = true,
+                                                    onPick = { opt ->
+                                                        pickedQuizWord = opt
+                                                        revealed = true
+                                                        speechEngine.playChime(if (opt.id == currentCard.id) "good" else "again")
+                                                    },
+                                                )
+                                            }
+                                            StudyMode.SPELL -> {
+                                                SpellingPromptBlock(
+                                                    card = currentCard,
+                                                    speechEngine = speechEngine,
+                                                    speechLang = settings.speechLang,
+                                                    onSubmit = { ans ->
+                                                        typedSpelling = ans
+                                                        revealed = true
+                                                        speechEngine.playChime(
+                                                            if (ans.trim().equals(currentCard.word.trim(), ignoreCase = true)) "good" else "again"
+                                                        )
+                                                    },
+                                                    onGiveUp = {
+                                                        typedSpelling = ""
+                                                        revealed = true
+                                                        speechEngine.playChime("flip")
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Revealed back content scrolls smoothly INSIDE the fixed-height card
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState()),
+                                    ) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = currentCard.word,
+                                            style = MaterialTheme.typography.headlineMedium,
+                                            color = palette.text,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth(),
                                         )
+                                        Spacer(Modifier.height(10.dp))
+                                        PhoneticPillsRow(
+                                            card = currentCard,
+                                            speechEngine = speechEngine,
+                                            speechLang = settings.speechLang,
+                                        )
+                                        Spacer(Modifier.height(14.dp))
+
+                                        if (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN) {
+                                            QuizResultBanner(pickedWord = pickedQuizWord, targetWord = currentCard)
+                                            Spacer(Modifier.height(12.dp))
+                                        } else if (studyMode == StudyMode.SPELL) {
+                                            SpellingResultBanner(targetWord = currentCard.word, typedWord = typedSpelling)
+                                            Spacer(Modifier.height(12.dp))
+                                        }
+
+                                        HorizontalDivider(thickness = 0.5.dp, color = palette.border)
+                                        Spacer(Modifier.height(12.dp))
+
+                                        WordDetailsSection(
+                                            card = currentCard,
+                                            settings = settings,
+                                            speechEngine = speechEngine,
+                                            allWords = state.words,
+                                            onSelectRelatedWord = { detailJumpCard = it },
+                                        )
+                                        Spacer(Modifier.height(8.dp))
                                     }
                                 }
-                                StudyMode.SPELL -> {
-                                    SpellingPromptBlock(
-                                        card = currentCard,
-                                        speechEngine = speechEngine,
-                                        speechLang = settings.speechLang,
-                                        onSubmit = { ans ->
-                                            typedSpelling = ans
-                                            revealed = true
-                                            speechEngine.playChime(
-                                                if (ans.trim().equals(currentCard.word.trim(), ignoreCase = true)) "good" else "again"
-                                            )
-                                        },
-                                        onGiveUp = {
-                                            typedSpelling = ""
-                                            revealed = true
-                                            speechEngine.playChime("flip")
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = revealed,
-                            enter = fadeIn() + expandVertically(),
-                            exit = ExitTransition.None,
-                        ) {
-                            Column {
-                                if (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN) {
-                                    QuizResultBanner(pickedWord = pickedQuizWord, targetWord = currentCard)
-                                    Spacer(Modifier.height(12.dp))
-                                } else if (studyMode == StudyMode.SPELL) {
-                                    SpellingResultBanner(targetWord = currentCard.word, typedWord = typedSpelling)
-                                    Spacer(Modifier.height(12.dp))
-                                }
-
-                                HorizontalDivider(thickness = 0.5.dp, color = palette.border)
-                                Spacer(Modifier.height(12.dp))
-
-                                WordDetailsSection(
-                                    card = currentCard,
-                                    settings = settings,
-                                    speechEngine = speechEngine,
-                                    allWords = state.words,
-                                    onSelectRelatedWord = { detailJumpCard = it },
-                                )
                             }
                         }
                     }
                 }
-            }
 
-            // Pinned sleek bottom rating controls
-            if (currentCard != null && revealed) {
-                val stage = currentItem?.stage ?: 0
-                val totalStages = max(1, settings.learnRepeats)
+                // FIXED-HEIGHT PINNED BOTTOM BAR (never shifts card height!)
                 val nextGap = SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier)
                 val isFinalStage = (stage + 1) >= totalStages
                 val rememberSub = if (isFinalStage) "明日复习" else "+$nextGap 词后再见"
@@ -534,54 +567,83 @@ fun LearnScreen(
                 Surface(color = palette.surface, modifier = Modifier.fillMaxWidth()) {
                     Column {
                         HorizontalDivider(thickness = 0.5.dp, color = palette.border)
-                        Row(
+                        AnimatedContent(
+                            targetState = revealed,
+                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(90)) },
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .height(72.dp)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilledTonalButton(
-                                onClick = { handleLearnOutcome(LearnOutcome.AGAIN) },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = palette.dangerSoft,
-                                    contentColor = palette.danger,
-                                ),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f).height(52.dp),
-                                contentPadding = PaddingValues(horizontal = 4.dp),
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("还没记住", fontWeight = FontWeight.Bold)
-                                    Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f))
+                            label = "learn_bottom_bar",
+                        ) { isRevealed ->
+                            if (!isRevealed) {
+                                Button(
+                                    onClick = {
+                                        revealed = true
+                                        speechEngine.playChime("flip")
+                                        if (studyMode == StudyMode.ZH_TO_EN) {
+                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    Text(
+                                        text = if (studyMode == StudyMode.ZH_TO_EN) "显示英文与发音" else "查看释义与例句",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
-                            }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = { handleLearnOutcome(LearnOutcome.AGAIN) },
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = palette.dangerSoft,
+                                            contentColor = palette.danger,
+                                        ),
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text("还没记住", fontWeight = FontWeight.Bold)
+                                            Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f))
+                                        }
+                                    }
 
-                            Button(
-                                onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1.45f).height(52.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp),
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("记住了", color = Color.White, fontWeight = FontWeight.Bold)
-                                    Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.88f))
-                                }
-                            }
+                                    Button(
+                                        onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1.45f).fillMaxHeight(),
+                                        contentPadding = PaddingValues(horizontal = 6.dp),
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text("记住了", color = Color.White, fontWeight = FontWeight.Bold)
+                                            Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.88f))
+                                        }
+                                    }
 
-                            FilledTonalButton(
-                                onClick = { handleLearnOutcome(LearnOutcome.KNOWN_ALREADY) },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = palette.okSoft,
-                                    contentColor = palette.ok,
-                                ),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(0.9f).height(52.dp),
-                                contentPadding = PaddingValues(horizontal = 4.dp),
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("早会了", fontWeight = FontWeight.Bold)
-                                    Text("30天后", style = MaterialTheme.typography.labelSmall, color = palette.ok.copy(alpha = 0.8f))
+                                    FilledTonalButton(
+                                        onClick = { handleLearnOutcome(LearnOutcome.KNOWN_ALREADY) },
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = palette.okSoft,
+                                            contentColor = palette.ok,
+                                        ),
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(0.9f).fillMaxHeight(),
+                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text("早会了", fontWeight = FontWeight.Bold)
+                                            Text("30天后", style = MaterialTheme.typography.labelSmall, color = palette.ok.copy(alpha = 0.8f))
+                                        }
+                                    }
                                 }
                             }
                         }

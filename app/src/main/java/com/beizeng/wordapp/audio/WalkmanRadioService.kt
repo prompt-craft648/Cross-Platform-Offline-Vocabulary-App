@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicLong
 
 data class WalkmanState(
     val title: String = "随身磨耳朵电台",
@@ -143,6 +144,7 @@ class WalkmanRadioService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val loopGen = AtomicLong(0L)
     private var playJob: Job? = null
     private var sleepJob: Job? = null
     private var mediaSession: MediaSessionCompat? = null
@@ -191,6 +193,7 @@ class WalkmanRadioService : Service() {
     }
 
     private fun pausePlayback() {
+        loopGen.incrementAndGet()
         playJob?.cancel()
         sleepJob?.cancel()
         speechEngine.stopAll()
@@ -204,6 +207,11 @@ class WalkmanRadioService : Service() {
     private fun skipBy(delta: Int) {
         val st = WalkmanController.state.value
         if (st.playlist.isEmpty()) return
+        // Immediately invalidate previous loop & cut audio BEFORE updating index
+        loopGen.incrementAndGet()
+        playJob?.cancel()
+        speechEngine.stopAll()
+
         val nextIdx = (st.currentIndex + delta + st.playlist.size) % st.playlist.size
         WalkmanController.mutate {
             it.copy(currentIndex = nextIdx, activePronIndex = null, activeExampleIndex = 0)
@@ -216,6 +224,7 @@ class WalkmanRadioService : Service() {
     }
 
     private fun stopAllAndExit() {
+        loopGen.incrementAndGet()
         playJob?.cancel()
         sleepJob?.cancel()
         speechEngine.stopAll()
@@ -246,11 +255,14 @@ class WalkmanRadioService : Service() {
     }
 
     private fun restartLoop() {
+        val myGen = loopGen.incrementAndGet()
         playJob?.cancel()
         speechEngine.stopAll()
 
         playJob = scope.launch {
-            while (isActive && WalkmanController.state.value.isPlaying) {
+            fun stillValid() = isActive && loopGen.get() == myGen && WalkmanController.state.value.isPlaying
+
+            while (stillValid()) {
                 val snap = WalkmanController.state.value
                 val card = snap.currentCard ?: break
 
@@ -262,12 +274,13 @@ class WalkmanRadioService : Service() {
                     listOf(com.beizeng.wordapp.model.PronunciationEntry(phonetic = ""))
                 }
                 for (pi in prons.indices) {
+                    if (!stillValid()) return@launch
                     val pron = prons[pi]
                     val posLabel = pron.pos?.let { " $it" }.orEmpty()
                     WalkmanController.mutate { it.copy(activePronIndex = pi, activeExampleIndex = 0) }
                     val repeats = WalkmanController.state.value.wordRepeats
                     for (r in 1..repeats) {
-                        if (!isActive || !WalkmanController.state.value.isPlaying) return@launch
+                        if (!stillValid()) return@launch
                         WalkmanController.mutate {
                             it.copy(
                                 stageLabel = if (prons.size > 1) {
@@ -277,21 +290,23 @@ class WalkmanRadioService : Service() {
                                 }
                             )
                         }
-                        speechEngine.speakPronunciationAndWait(
+                        val ok = speechEngine.speakPronunciationAndWait(
                             word = card.word,
                             pron = pron,
                             rateOverride = WalkmanController.state.value.rate,
                         )
-                        delay(450L)
+                        if (!ok || !stillValid()) return@launch
+                        delay(420L)
                     }
                 }
+                if (!stillValid()) return@launch
                 WalkmanController.mutate { it.copy(activePronIndex = null) }
 
                 // 2. Read ALL bilingual English examples sequentially
                 val examples = card.effectiveExamples()
                 if (WalkmanController.state.value.readExample && examples.isNotEmpty()) {
                     for (ei in examples.indices) {
-                        if (!isActive || !WalkmanController.state.value.isPlaying) return@launch
+                        if (!stillValid()) return@launch
                         WalkmanController.mutate {
                             it.copy(
                                 activeExampleIndex = ei,
@@ -302,20 +317,23 @@ class WalkmanRadioService : Service() {
                                 }
                             )
                         }
-                        speechEngine.speakSentenceAndWait(
+                        val ok = speechEngine.speakSentenceAndWait(
                             sentence = examples[ei].en,
                             rateOverride = WalkmanController.state.value.rate,
                         )
-                        if (ei + 1 < examples.size) delay(450L)
+                        if (!ok || !stillValid()) return@launch
+                        if (ei + 1 < examples.size) delay(420L)
                     }
                 }
 
                 // 3. Memory pause before advancing
+                if (!stillValid()) return@launch
                 WalkmanController.mutate { it.copy(stageLabel = "记忆停顿中...") }
                 val pauseMs = (WalkmanController.state.value.pauseSec * 1000f).toLong().coerceAtLeast(400L)
                 delay(pauseMs)
 
-                // 4. Advance to next word
+                // 4. Advance ONLY if still the active unbroken loop generation
+                if (!stillValid()) return@launch
                 val latest = WalkmanController.state.value
                 if (latest.currentIndex + 1 < latest.playlist.size) {
                     WalkmanController.mutate {
