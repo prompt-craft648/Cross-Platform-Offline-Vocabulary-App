@@ -107,22 +107,24 @@ fun StudyModeDropdownChip(
 }
 
 /**
- * Full-height fixed-size flashcard deck with silky continuous swipe physics:
- * - Always occupies the exact same full-height card frame (front OR revealed) — zero height jumps!
- * - Subtle underlying deck card rests cleanly behind and rises smoothly (0.955 -> 1.0) as you drag
- * - Works on BOTH front face (before reveal) and back face (after reveal)
- * - Uses VelocityTracker for responsive flicks + inertial fly-off exit + seamless incoming deck rise
+ * Full-height fixed-size flashcard deck with pre-rendered next card underneath:
+ * - Renders the REAL next card (`nextCardContent`) inside the underlying deck frame so
+ *   dragging left/right smoothly reveals & scales up the actual upcoming word (never a blank box!).
+ * - When a card exits via swipe, `promoteFromSwipe` lets the promoted card start at exact
+ *   `scale=1f, y=0f, alpha=1f` matching the final frame of the underlying card -> ZERO blink or bounce!
  */
 @Composable
 fun SwipeableStudyCard(
     cardKey: String,
     swipeEnabled: Boolean,
     hasNextCard: Boolean = true,
+    promotedFromSwipe: Boolean = false,
     leftLabel: String,
     rightLabel: String,
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
     modifier: Modifier = Modifier,
+    nextCardContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val palette = WordAppTheme.palette
@@ -134,22 +136,24 @@ fun SwipeableStudyCard(
     val flyOutX = screenWidthPx * 1.25f
 
     val offsetX = remember(cardKey) { Animatable(0f) }
-    val cardAlpha = remember(cardKey) { Animatable(0.75f) }
-    val cardScale = remember(cardKey) { Animatable(0.955f) }
-    val cardEnterY = remember(cardKey) { Animatable(with(density) { 10.dp.toPx() }) }
+    val cardAlpha = remember(cardKey) { Animatable(if (promotedFromSwipe) 1f else 0.78f) }
+    val cardScale = remember(cardKey) { Animatable(if (promotedFromSwipe) 1f else 0.96f) }
+    val cardEnterY = remember(cardKey) { Animatable(if (promotedFromSwipe) 0f else with(density) { 10.dp.toPx() }) }
     var isDismissing by remember(cardKey) { mutableStateOf(false) }
     var crossedThreshold by remember(cardKey) { mutableStateOf(false) }
 
-    // Incoming card rises cleanly from the exact resting pose of the underlying deck card
+    // Smooth entrance only when switching via button tap; swipe handoff is already 1:1 at 1.0f!
     LaunchedEffect(cardKey) {
-        launch {
-            cardAlpha.animateTo(1f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
-        }
-        launch {
-            cardScale.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 520f))
-        }
-        launch {
-            cardEnterY.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 520f))
+        if (!promotedFromSwipe) {
+            launch {
+                cardAlpha.animateTo(1f, tween(durationMillis = 150, easing = FastOutSlowInEasing))
+            }
+            launch {
+                cardScale.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 520f))
+            }
+            launch {
+                cardEnterY.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 520f))
+            }
         }
     }
 
@@ -166,24 +170,38 @@ fun SwipeableStudyCard(
     )
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Resting physical deck card underneath — exact same full-height frame!
+        // Pre-rendered REAL next card underneath — smoothly scales 0.955 -> 1.0 & brightens as you drag!
         if (hasNextCard) {
             val underScale = 0.955f + 0.045f * dragProgress
             val underShiftY = with(density) { (10.dp * (1f - dragProgress)).toPx() }
-            val underAlpha = 0.55f + 0.45f * dragProgress
+            val scrimAlpha = (1f - dragProgress) * if (palette.isDark) 0.32f else 0.14f
             Surface(
                 shape = RoundedCornerShape(26.dp),
-                color = palette.surfaceSubtle,
-                border = BorderStroke(0.5.dp, palette.border.copy(alpha = 0.45f)),
+                color = palette.surface,
+                border = BorderStroke(0.75.dp, palette.border.copy(alpha = 0.5f)),
+                shadowElevation = if (palette.isDark) 0.dp else 1.dp,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
                         scaleX = underScale
                         scaleY = underScale
                         translationY = underShiftY
-                        alpha = underAlpha
                     },
-            ) {}
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (nextCardContent != null) {
+                        nextCardContent()
+                    }
+                    // Subtle depth dimming veil that lifts completely to 0 as next card arrives
+                    if (scrimAlpha > 0.005f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(palette.bg.copy(alpha = scrimAlpha))
+                        )
+                    }
+                }
+            }
         }
 
         Box(
@@ -796,4 +814,142 @@ fun formatCardStatusLabel(card: WordCard): String = when (card.wordStatus) {
     WordStatus.LEARNING -> "学习中 · ${card.intervalDays.coerceAtLeast(1)}天"
     WordStatus.REVIEW -> "复习中 · 间隔 ${card.intervalDays} 天"
     WordStatus.MASTERED -> "已掌握 · ${card.intervalDays}天"
+}
+
+/**
+ * Lightweight pixel-matched front preview of the upcoming card rendered inside the deck stack
+ * so the user sees the real next word rising smoothly behind the card being swiped!
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun NextCardFrontPreview(
+    card: WordCard,
+    statusLabel: String,
+    statusColor: Color,
+    studyMode: StudyMode,
+    speechLang: String,
+) {
+    val palette = WordAppTheme.palette
+    val prons = remember(card.id, card.pronunciations, card.phonetic) { card.effectivePronunciations() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+    ) {
+        // Matching top meta row height
+        Row(
+            modifier = Modifier.fillMaxWidth().height(32.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(statusColor)
+            )
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            when (studyMode) {
+                StudyMode.ZH_TO_EN, StudyMode.SPELL -> {
+                    Text(
+                        text = card.meaning,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = palette.text,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    )
+                }
+                StudyMode.LISTEN -> {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(62.dp)
+                            .clip(CircleShape)
+                            .background(statusColor),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                }
+                StudyMode.EN_TO_ZH, StudyMode.QUIZ -> {
+                    Text(
+                        text = card.word,
+                        style = MaterialTheme.typography.displaySmall,
+                        color = palette.text,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (prons.isNotEmpty()) {
+                        Spacer(Modifier.height(14.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            prons.forEach { pron ->
+                                val ipa = pron.displayIpa(speechLang)
+                                Surface(shape = RoundedCornerShape(999.dp), color = palette.surfaceSubtle) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                            contentDescription = null,
+                                            tint = palette.learn,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        if (!pron.pos.isNullOrBlank()) {
+                                            Text(pron.pos, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = palette.review)
+                                            Spacer(Modifier.width(4.dp))
+                                        }
+                                        Text(ipa.ifBlank { card.word }, style = MaterialTheme.typography.labelLarge, color = palette.text)
+                                    }
+                                }
+                            }
+                            Surface(shape = RoundedCornerShape(999.dp), color = palette.surfaceSubtle) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SlowMotionVideo,
+                                        contentDescription = null,
+                                        tint = palette.muted,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("慢读", style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(36.dp))
+                    Text(
+                        text = "点卡片看释义 · 左右滑直接切词",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted.copy(alpha = 0.7f),
+                    )
+                }
+            }
+        }
+    }
 }

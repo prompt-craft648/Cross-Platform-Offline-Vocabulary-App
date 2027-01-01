@@ -83,6 +83,7 @@ fun ReviewScreen(
     var cardShownAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     var revealed by remember { mutableStateOf(false) }
+    var promotedFromSwipe by remember { mutableStateOf(false) }
     var pickedQuizWord by remember { mutableStateOf<WordCard?>(null) }
     var typedSpelling by remember { mutableStateOf("") }
     var undoStack by remember { mutableStateOf<List<ReviewUndoSnapshot>>(emptyList()) }
@@ -130,6 +131,7 @@ fun ReviewScreen(
 
     val currentWordId = queue.firstOrNull()
     val currentCard = currentWordId?.let { wordMap[it] }
+    val nextCard = queue.getOrNull(1)?.let { wordMap[it] }
 
     val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
         if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
@@ -153,10 +155,11 @@ fun ReviewScreen(
         }
     }
 
-    fun handleRating(rating: ReviewRating) {
+    fun handleRating(rating: ReviewRating, fromSwipe: Boolean = false) {
         val card = currentCard ?: return
         // Immediately stop previous word/sentence playback so new card speaks cleanly & never gets skipped
         speechEngine.stopAll()
+        promotedFromSwipe = fromSwipe
 
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.applyReviewRating(
@@ -209,6 +212,7 @@ fun ReviewScreen(
     fun handleUndo() {
         val last = undoStack.lastOrNull() ?: return
         speechEngine.stopAll()
+        promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
         onUndoReviewRating(last.previousCard, last.rating, last.studySecondsDelta)
         if (last.rating == ReviewRating.KNOWN) {
@@ -395,11 +399,23 @@ fun ReviewScreen(
                     SwipeableStudyCard(
                         cardKey = "${currentCard.id}-$cardStepCounter",
                         swipeEnabled = true, // Always swipeable, front AND back!
-                        hasNextCard = queue.size > 1,
+                        hasNextCard = nextCard != null,
+                        promotedFromSwipe = promotedFromSwipe,
                         leftLabel = "不记得",
                         rightLabel = "记得",
-                        onSwipeLeft = { handleRating(ReviewRating.FORGOT) },
-                        onSwipeRight = { handleRating(ReviewRating.KNOWN) },
+                        onSwipeLeft = { handleRating(ReviewRating.FORGOT, fromSwipe = true) },
+                        onSwipeRight = { handleRating(ReviewRating.KNOWN, fromSwipe = true) },
+                        nextCardContent = nextCard?.let { nc ->
+                            {
+                                NextCardFrontPreview(
+                                    card = nc,
+                                    statusLabel = formatCardStatusLabel(nc),
+                                    statusColor = palette.review,
+                                    studyMode = studyMode,
+                                    speechLang = settings.speechLang,
+                                )
+                            }
+                        },
                     ) {
                         val tapToRevealEnabled = !revealed && (studyMode == StudyMode.EN_TO_ZH || studyMode == StudyMode.ZH_TO_EN)
                         Column(

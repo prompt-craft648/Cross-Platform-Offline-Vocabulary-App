@@ -74,6 +74,7 @@ fun LearnScreen(
     var cardShownAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     var revealed by remember { mutableStateOf(false) }
+    var promotedFromSwipe by remember { mutableStateOf(false) }
     var pickedQuizWord by remember { mutableStateOf<WordCard?>(null) }
     var typedSpelling by remember { mutableStateOf("") }
     var undoStack by remember { mutableStateOf<List<LearnUndoSnapshot>>(emptyList()) }
@@ -112,6 +113,8 @@ fun LearnScreen(
 
     val currentItem = queue.firstOrNull()
     val currentCard = currentItem?.let { wordMap[it.wordId] }
+    val nextItem = queue.getOrNull(1)
+    val nextCard = nextItem?.let { wordMap[it.wordId] }
 
     val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
         if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
@@ -135,10 +138,11 @@ fun LearnScreen(
         }
     }
 
-    fun handleLearnOutcome(outcome: LearnOutcome) {
+    fun handleLearnOutcome(outcome: LearnOutcome, fromSwipe: Boolean = false) {
         val card = currentCard ?: return
         // Immediately stop any previous word/sentence playback so new card never bleeds or gets skipped
         speechEngine.stopAll()
+        promotedFromSwipe = fromSwipe
 
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.advanceLearnQueue(
@@ -191,6 +195,7 @@ fun LearnScreen(
     fun handleUndo() {
         val last = undoStack.lastOrNull() ?: return
         speechEngine.stopAll()
+        promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
         if (last.graduated && last.previousCard != null) {
             onUndoLearnGraduation(last.previousCard, last.studySecondsDelta)
@@ -346,11 +351,24 @@ fun LearnScreen(
                     SwipeableStudyCard(
                         cardKey = "${currentCard.id}-$cardStepCounter",
                         swipeEnabled = true, // Always swipeable, front AND back!
-                        hasNextCard = queue.size > 1,
+                        hasNextCard = nextCard != null,
+                        promotedFromSwipe = promotedFromSwipe,
                         leftLabel = "还没记住",
                         rightLabel = "记住了",
-                        onSwipeLeft = { handleLearnOutcome(LearnOutcome.AGAIN) },
-                        onSwipeRight = { handleLearnOutcome(LearnOutcome.REMEMBER) },
+                        onSwipeLeft = { handleLearnOutcome(LearnOutcome.AGAIN, fromSwipe = true) },
+                        onSwipeRight = { handleLearnOutcome(LearnOutcome.REMEMBER, fromSwipe = true) },
+                        nextCardContent = nextCard?.let { nc ->
+                            val nStage = nextItem?.stage ?: 0
+                            {
+                                NextCardFrontPreview(
+                                    card = nc,
+                                    statusLabel = "第 ${nStage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
+                                    statusColor = palette.learn,
+                                    studyMode = studyMode,
+                                    speechLang = settings.speechLang,
+                                )
+                            }
+                        },
                     ) {
                         val tapToRevealEnabled = !revealed && (studyMode == StudyMode.EN_TO_ZH || studyMode == StudyMode.ZH_TO_EN)
                         Column(
