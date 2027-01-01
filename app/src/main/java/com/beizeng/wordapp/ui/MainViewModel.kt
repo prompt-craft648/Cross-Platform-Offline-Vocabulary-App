@@ -11,6 +11,7 @@ import com.beizeng.wordapp.core.DateUtil
 import com.beizeng.wordapp.core.SrsEngine
 import com.beizeng.wordapp.data.BuiltInBookPack
 import com.beizeng.wordapp.model.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -57,10 +58,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _todayKey = MutableStateFlow(DateUtil.todayKey())
     private val _ready = MutableStateFlow(false)
+    private val _builtInPacks = MutableStateFlow<List<BuiltInBookPack>>(emptyList())
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
-    private val builtInPacks: List<BuiltInBookPack> = repo.getBuiltInPacks()
+    // Single-consumer serialized write queue prevents concurrent grade/undo/star/note races (P0-06)
+    private val writeQueue = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
 
     val uiState: StateFlow<MainUiState> = combine(
         _ready,
@@ -70,6 +73,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.dailyLogsFlow,
         repo.settingsFlow,
         speechEngine.status,
+        _builtInPacks,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         MainUiState(
@@ -80,17 +84,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dailyLogs = arr[4] as List<DailyLog>,
             settings = arr[5] as AppSettings,
             speechStatus = arr[6] as SpeechEngineStatus,
-            builtInPacks = builtInPacks,
+            builtInPacks = arr[7] as List<BuiltInBookPack>,
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = MainUiState(builtInPacks = builtInPacks),
+        initialValue = MainUiState(),
     )
 
     init {
         viewModelScope.launch {
+            for (action in writeQueue) {
+                runCatching { action() }.onFailure { err ->
+                    showToast("操作失败：${err.message ?: "请重试"}")
+                }
+            }
+        }
+        viewModelScope.launch {
             repo.ensureInitialized()
+            _builtInPacks.value = repo.getBuiltInPacks()
             _ready.value = true
         }
         viewModelScope.launch {
@@ -100,10 +112,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun enqueueWrite(block: suspend () -> Unit) {
+        writeQueue.trySend(block)
+    }
+
     fun refreshToday() {
         val nowKey = DateUtil.todayKey()
         if (_todayKey.value != nowKey) _todayKey.value = nowKey
         speechEngine.refreshStatus()
+    }
+
+    fun retryNeuralSpeech() {
+        speechEngine.retryInitialize()
+        showToast("正在重新初始化离线 IPA 神经语音引擎...")
     }
 
     fun showToast(msg: String) {
@@ -111,9 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        viewModelScope.launch {
-            repo.updateSettings(transform)
-        }
+        enqueueWrite { repo.updateSettings(transform) }
     }
 
     fun selectBook(bookId: String) {
@@ -122,14 +141,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createBook(name: String, description: String = "") {
         if (name.isBlank()) return
-        viewModelScope.launch {
+        enqueueWrite {
             repo.createBook(name.trim(), description.trim())
             showToast("已创建词书「${name.trim()}」")
         }
     }
 
     fun installBuiltInPack(pack: BuiltInBookPack) {
-        viewModelScope.launch {
+        enqueueWrite {
             repo.installBuiltInPack(pack)
             showToast("已离线导入「${pack.name}」（${pack.items.size} 词）")
         }
@@ -137,164 +156,166 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun renameBook(bookId: String, newName: String) {
         if (newName.isBlank()) return
-        viewModelScope.launch {
+        enqueueWrite {
             repo.renameBook(bookId, newName.trim())
             showToast("词书名称已更新")
         }
     }
 
     fun resetBookProgress(bookId: String) {
-        viewModelScope.launch {
+        enqueueWrite {
             repo.resetBookProgress(bookId)
             showToast("已重置该词书的学习进度")
         }
     }
 
     fun deleteBook(bookId: String) {
-        viewModelScope.launch {
+        enqueueWrite {
             repo.deleteBook(bookId)
             showToast("词书已删除")
         }
     }
 
     fun addWord(bookId: String, entry: ParsedWordEntry) {
-        viewModelScope.launch {
+        enqueueWrite {
             repo.addWord(bookId, entry)
             showToast("已添加单词「${entry.word}」")
         }
     }
 
-    fun saveWord(card: WordCard) {
-        viewModelScope.launch {
-            repo.saveWord(card)
+    fun saveEditedWord(card: WordCard) {
+        enqueueWrite {
+            repo.saveEditedWord(card)
+            showToast("单词已更新")
         }
     }
 
     fun toggleStar(card: WordCard) {
-        viewModelScope.launch {
-            val next = card.copy(starred = !card.starred)
-            repo.saveWord(next)
-            showToast(if (next.starred) "已加入难词本" else "已移出难词本")
+        enqueueWrite {
+            val next = !card.starred
+            repo.setWordStarred(card.id, next)
+            showToast(if (next) "已加入难词收藏" else "已移出难词收藏")
         }
     }
 
     fun updateNote(card: WordCard, note: String) {
-        viewModelScope.launch {
-            repo.saveWord(card.copy(note = note.trim()))
+        enqueueWrite {
+            repo.setWordNote(card.id, note)
             showToast("记忆笔记已保存")
         }
     }
 
     fun scheduleForTodayReview(card: WordCard) {
-        viewModelScope.launch {
-            val today = _todayKey.value
-            val updated = card.copy(
-                status = if (card.wordStatus == WordStatus.NEW) WordStatus.LEARNING.wire else card.status,
-                intervalDays = maxOf(1, card.intervalDays),
-                learnedDate = card.learnedDate ?: today,
-                nextReviewDate = today,
-            )
-            repo.saveWord(updated)
-            showToast("已将「${card.word}」加入今日复习队列")
+        enqueueWrite {
+            val today = DateUtil.todayKey()
+            _todayKey.value = today
+            val ok = repo.scheduleLearnedWordForTodayReview(card.id, today)
+            if (ok) {
+                showToast("已将「${card.word}」加入今日复习队列")
+            } else {
+                showToast("「${card.word}」尚未学过，请先在「学新词」模块学习")
+            }
         }
     }
 
     fun deleteWord(wordId: String) {
-        viewModelScope.launch {
+        enqueueWrite {
             repo.deleteWord(wordId)
             showToast("单词已删除")
         }
     }
 
-    fun bulkDeleteWords(ids: List<String>) {
-        viewModelScope.launch {
-            repo.bulkDeleteWords(ids)
+    fun bulkDeleteWords(bookId: String, ids: List<String>) {
+        enqueueWrite {
+            repo.bulkDeleteWords(bookId, ids)
             showToast("已批量删除 ${ids.size} 个单词")
         }
     }
 
-    fun bulkMoveWords(ids: List<String>, targetBookId: String) {
-        viewModelScope.launch {
-            repo.bulkMoveWords(ids, targetBookId)
+    fun bulkMoveWords(sourceBookId: String, ids: List<String>, targetBookId: String) {
+        enqueueWrite {
+            repo.bulkMoveWords(sourceBookId, ids, targetBookId)
             showToast("已移动 ${ids.size} 个单词")
         }
     }
 
-    fun bulkResetWords(ids: List<String>) {
-        viewModelScope.launch {
-            repo.bulkResetWords(ids)
+    fun bulkResetWords(bookId: String, ids: List<String>) {
+        enqueueWrite {
+            repo.bulkResetWords(bookId, ids)
             showToast("已重置 ${ids.size} 个单词进度")
         }
     }
 
-    fun bulkStarWords(ids: List<String>, starred: Boolean) {
-        viewModelScope.launch {
-            repo.bulkStarWords(ids, starred)
+    fun bulkStarWords(bookId: String, ids: List<String>, starred: Boolean) {
+        enqueueWrite {
+            repo.bulkStarWords(bookId, ids, starred)
             showToast(if (starred) "已标记 ${ids.size} 词为难词" else "已取消 ${ids.size} 词难词标记")
         }
     }
 
     fun commitLearnGraduation(
-        updatedCard: WordCard,
+        wordId: String,
+        action: String,
+        dateKey: String,
+        masteryThresholdDays: Int,
         studySecondsDelta: Int,
+        onCommitted: (WordCard?) -> Unit,
     ) {
-        viewModelScope.launch {
-            repo.commitCardAndLog(
-                card = updatedCard,
-                dateKey = _todayKey.value,
-                newLearnedDelta = 1,
+        enqueueWrite {
+            val prev = repo.commitLearnGraduationAtomic(
+                wordId = wordId,
+                action = action,
+                dateKey = dateKey,
+                masteryThresholdDays = masteryThresholdDays,
                 studySecondsDelta = studySecondsDelta,
             )
+            onCommitted(prev)
         }
     }
 
     fun undoLearnGraduation(
         previousCard: WordCard,
+        originalDateKey: String,
         studySecondsDelta: Int,
     ) {
-        viewModelScope.launch {
-            repo.commitCardAndLog(
-                card = previousCard,
-                dateKey = _todayKey.value,
-                newLearnedDelta = -1,
-                studySecondsDelta = -studySecondsDelta,
-            )
+        enqueueWrite {
+            repo.undoLearnGraduationAtomic(previousCard, originalDateKey, studySecondsDelta)
         }
     }
 
-    fun commitReviewRating(
-        updatedCard: WordCard,
+    fun commitReviewAttempt(
+        wordId: String,
         rating: ReviewRating,
+        attemptType: ReviewAttemptType,
+        dateKey: String,
+        multiplier: Double,
+        masteryThresholdDays: Int,
         studySecondsDelta: Int,
+        onCommitted: (WordCard?, Boolean) -> Unit,
     ) {
-        viewModelScope.launch {
-            repo.commitCardAndLog(
-                card = updatedCard,
-                dateKey = _todayKey.value,
-                reviewedDelta = 1,
-                forgotDelta = if (rating == ReviewRating.FORGOT) 1 else 0,
-                fuzzyDelta = if (rating == ReviewRating.FUZZY) 1 else 0,
-                knownDelta = if (rating == ReviewRating.KNOWN) 1 else 0,
+        enqueueWrite {
+            val (prev, shouldRequeue) = repo.commitReviewAttemptAtomic(
+                wordId = wordId,
+                rating = rating,
+                attemptType = attemptType,
+                dateKey = dateKey,
+                multiplier = multiplier,
+                masteryThresholdDays = masteryThresholdDays,
                 studySecondsDelta = studySecondsDelta,
             )
+            onCommitted(prev, shouldRequeue)
         }
     }
 
-    fun undoReviewRating(
+    fun undoReviewAttempt(
         previousCard: WordCard,
         rating: ReviewRating,
+        mutatedSchedule: Boolean,
+        originalDateKey: String,
         studySecondsDelta: Int,
     ) {
-        viewModelScope.launch {
-            repo.commitCardAndLog(
-                card = previousCard,
-                dateKey = _todayKey.value,
-                reviewedDelta = -1,
-                forgotDelta = if (rating == ReviewRating.FORGOT) -1 else 0,
-                fuzzyDelta = if (rating == ReviewRating.FUZZY) -1 else 0,
-                knownDelta = if (rating == ReviewRating.KNOWN) -1 else 0,
-                studySecondsDelta = -studySecondsDelta,
-            )
+        enqueueWrite {
+            repo.undoReviewAttemptAtomic(previousCard, rating, mutatedSchedule, originalDateKey, studySecondsDelta)
         }
     }
 
@@ -303,37 +324,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         newBookName: String?,
         entries: List<ParsedWordEntry>,
         overwriteDuplicates: Boolean,
-        onComplete: () -> Unit = {},
+        onComplete: (Boolean) -> Unit = {},
     ) {
         viewModelScope.launch {
-            val (added, updated, skipped) = repo.importEntries(
-                targetBookId = targetBookId,
-                newBookName = newBookName,
-                entries = entries,
-                overwriteDuplicates = overwriteDuplicates,
-            )
-            val summary = buildString {
-                append("导入完成：新增 $added 词")
-                if (updated > 0) append("，覆盖 $updated 词")
-                if (skipped > 0) append("，跳过重复 $skipped 词")
+            try {
+                val (added, updated, skipped) = repo.importEntries(
+                    targetBookId = targetBookId,
+                    newBookName = newBookName,
+                    entries = entries,
+                    overwriteDuplicates = overwriteDuplicates,
+                )
+                val summary = buildString {
+                    append("导入完成：新增 $added 词")
+                    if (updated > 0) append("，覆盖 $updated 词")
+                    if (skipped > 0) append("，跳过重复 $skipped 词")
+                }
+                showToast(summary)
+                onComplete(true)
+            } catch (e: Exception) {
+                showToast("导入失败：${e.message ?: "请检查文件格式"}")
+                onComplete(false)
             }
-            showToast(summary)
-            onComplete()
         }
     }
 
-    suspend fun exportBackupJson(): String = repo.exportBackupJson()
+    suspend fun buildBackupJson(): String = repo.buildBackupJson()
+
+    fun markBackupCompleted() {
+        enqueueWrite { repo.markBackupCompleted() }
+    }
 
     suspend fun exportBookJson(bookId: String): String = repo.exportBookJson(bookId)
 
-    fun restoreBackupJson(rawJson: String, onSuccess: () -> Unit = {}) {
+    suspend fun inspectBackupJson(rawJson: String): Result<BackupInspection> =
+        repo.inspectBackupJson(rawJson).map { it.first }
+
+    fun restoreBackupJson(rawJson: String, onFinished: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
             try {
                 val payload = repo.restoreBackupJson(rawJson)
                 showToast("备份已恢复：${payload.books.size} 本词书、${payload.words.size} 个单词")
-                onSuccess()
+                onFinished(true)
             } catch (e: Exception) {
-                showToast("恢复失败：${e.message ?: "备份格式无效"}")
+                showToast("恢复已拦截：${e.message ?: "备份格式无效"}")
+                onFinished(false)
             }
         }
     }

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.SrsEngine
 import com.beizeng.wordapp.model.*
@@ -39,9 +40,14 @@ enum class ReviewScope(val label: String) {
 }
 
 private data class ReviewUndoSnapshot(
-    val previousQueue: List<String>,
+    val snapshotId: Int,
+    val previousQueue: List<ReviewSessionItem>,
+    val previousMissedWordIds: Set<String>,
     val previousCard: WordCard,
     val rating: ReviewRating,
+    val mutatedSchedule: Boolean,
+    val incrementedReviewed: Boolean,
+    val originalDateKey: String,
     val studySecondsDelta: Int,
 )
 
@@ -54,8 +60,23 @@ fun ReviewScreen(
     onToggleStar: (WordCard) -> Unit,
     onSaveNote: (WordCard, String) -> Unit,
     onEditCard: (WordCard) -> Unit,
-    onCommitReviewRating: (WordCard, ReviewRating, Int) -> Unit,
-    onUndoReviewRating: (WordCard, ReviewRating, Int) -> Unit,
+    onCommitReviewAttempt: (
+        wordId: String,
+        rating: ReviewRating,
+        attemptType: ReviewAttemptType,
+        dateKey: String,
+        multiplier: Double,
+        masteryThresholdDays: Int,
+        studySecondsDelta: Int,
+        onCommitted: (WordCard?, Boolean) -> Unit,
+    ) -> Unit,
+    onUndoReviewAttempt: (
+        previousCard: WordCard,
+        rating: ReviewRating,
+        mutatedSchedule: Boolean,
+        originalDateKey: String,
+        studySecondsDelta: Int,
+    ) -> Unit,
     onGoDashboard: () -> Unit,
     onGoLearn: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -74,14 +95,18 @@ fun ReviewScreen(
     var extraAllowance by remember { mutableIntStateOf(0) }
     var drillWordIds by remember { mutableStateOf<List<String>?>(null) }
 
-    var queue by remember { mutableStateOf<List<String>>(emptyList()) }
+    // Typed session queue tracks DUE vs RETRY vs DRILL so retries NEVER double-multiply intervals (P0-04)!
+    var queue by remember { mutableStateOf<List<ReviewSessionItem>>(emptyList()) }
     var initialSessionCount by remember { mutableIntStateOf(0) }
     var reviewedInSession by remember { mutableIntStateOf(0) }
     var cardStepCounter by remember { mutableIntStateOf(0) }
+    var lastGradedStep by remember { mutableIntStateOf(-1) }
+    var snapshotSeq by remember { mutableIntStateOf(0) }
     var missedWordIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sessionStartedAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var cardShownAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
+    var deckPhase by remember { mutableStateOf(DeckPhase.IDLE) }
     var revealed by remember { mutableStateOf(false) }
     var promotedFromSwipe by remember { mutableStateOf(false) }
     var pickedQuizWord by remember { mutableStateOf<WordCard?>(null) }
@@ -91,7 +116,7 @@ fun ReviewScreen(
     var detailJumpCard by remember { mutableStateOf<WordCard?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { speechEngine.stopAll() }
+        onDispose { speechEngine.stopForegroundIfActive() }
     }
 
     val matchingCandidates = remember(scope, state.words, state.activeBook?.id, state.todayKey) {
@@ -104,7 +129,8 @@ fun ReviewScreen(
 
     LaunchedEffect(scope, state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
         if (!state.ready) return@LaunchedEffect
-        speechEngine.stopAll()
+        speechEngine.stopForegroundIfActive()
+        val isDrillSession = drillWordIds != null || scope == ReviewScope.HARD_WORDS
         val list = if (drillWordIds != null) {
             drillWordIds!!.mapNotNull { wordMap[it] }
         } else {
@@ -116,10 +142,13 @@ fun ReviewScreen(
                 ordered.take(if (extraAllowance == Int.MAX_VALUE) ordered.size else cap)
             }
         }
-        queue = list.map { it.id }
+        val initialType = if (isDrillSession) ReviewAttemptType.DRILL else ReviewAttemptType.DUE
+        queue = list.map { ReviewSessionItem(it.id, initialType) }
         initialSessionCount = list.size
         reviewedInSession = 0
         cardStepCounter = 0
+        lastGradedStep = -1
+        deckPhase = DeckPhase.IDLE
         missedWordIds = emptySet()
         undoStack = emptyList()
         sessionStartedAt = System.currentTimeMillis()
@@ -129,10 +158,12 @@ fun ReviewScreen(
         typedSpelling = ""
     }
 
-    val currentWordId = queue.firstOrNull()
-    val currentCard = currentWordId?.let { wordMap[it] }
-    val nextCard = if (queue.size > 1) wordMap[queue[1]] else null
-    val prevCard = if (queue.size > 1) wordMap[queue.last()] else null
+    val currentItem = queue.firstOrNull()
+    val currentCard = currentItem?.let { wordMap[it.wordId] }
+    val nextItem = if (queue.size > 1) queue[1] else null
+    val nextCard = nextItem?.let { wordMap[it.wordId] }
+    val prevItem = if (queue.size > 1) queue.last() else null
+    val prevCard = prevItem?.let { wordMap[it.wordId] }
 
     val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
         if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
@@ -146,7 +177,11 @@ fun ReviewScreen(
         pickedQuizWord = null
         typedSpelling = ""
         if (currentCard != null && (settings.autoSpeak || studyMode == StudyMode.LISTEN)) {
-            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+            speechEngine.speakPronunciation(
+                word = currentCard.word,
+                pron = currentCard.effectivePronunciations().firstOrNull(),
+                owner = AudioOwner.REVIEW,
+            )
         }
     }
 
@@ -162,7 +197,7 @@ fun ReviewScreen(
      */
     fun browseCard(forward: Boolean) {
         if (queue.size <= 1) return
-        speechEngine.stopAll()
+        speechEngine.stopAll(AudioOwner.REVIEW)
         promotedFromSwipe = true
         revealed = false
         pickedQuizWord = null
@@ -175,17 +210,31 @@ fun ReviewScreen(
         }
     }
 
+    fun formatItemStatusLabel(card: WordCard, item: ReviewSessionItem): String {
+        val base = formatCardStatusLabel(card)
+        return when (item.attemptType) {
+            ReviewAttemptType.DUE -> base
+            ReviewAttemptType.RETRY -> "本轮重练 · 不重复倍增"
+            ReviewAttemptType.DRILL -> "专项练习 · 不改排程"
+        }
+    }
+
     fun handleRating(rating: ReviewRating) {
+        if (deckPhase != DeckPhase.IDLE || lastGradedStep == cardStepCounter) return
+        val item = currentItem ?: return
         val card = currentCard ?: return
-        // Immediately stop previous word/sentence playback so new card speaks cleanly & never gets skipped
-        speechEngine.stopAll()
+        lastGradedStep = cardStepCounter
+
+        speechEngine.stopAll(AudioOwner.REVIEW)
         promotedFromSwipe = false
 
+        val actionDateKey = state.todayKey
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
-        val res = SrsEngine.applyReviewRating(
+        val previewRes = SrsEngine.applyReviewAttempt(
             card = card,
             rating = rating,
-            todayKey = state.todayKey,
+            attemptType = item.attemptType,
+            todayKey = actionDateKey,
             multiplier = settings.intervalMultiplier,
             masteryThresholdDays = settings.masteryThresholdDays,
         )
@@ -197,17 +246,24 @@ fun ReviewScreen(
         }
         speechEngine.playChime(chime)
 
+        val prevMissed = missedWordIds
         if (rating != ReviewRating.KNOWN) {
             missedWordIds = missedWordIds + card.id
         }
 
         val rest = queue.drop(1)
-        val nextQueue = if (res.shouldRequeueInSession) {
+        val nextQueue = if (previewRes.shouldRequeueInSession) {
             val gap = if (rating == ReviewRating.FORGOT) 2 else 4
             val insertAt = min(gap, rest.size)
+            // Re-queued DUE items become RETRY so finishing them later NEVER double-multiplies intervals!
+            val requeueType = if (item.attemptType == ReviewAttemptType.DRILL) {
+                ReviewAttemptType.DRILL
+            } else {
+                ReviewAttemptType.RETRY
+            }
             buildList {
                 addAll(rest.take(insertAt))
-                add(card.id)
+                add(ReviewSessionItem(card.id, requeueType))
                 addAll(rest.drop(insertAt))
             }
         } else {
@@ -215,8 +271,35 @@ fun ReviewScreen(
             rest
         }
 
-        onCommitReviewRating(res.updatedCard, rating, elapsedSec)
-        undoStack = (undoStack + ReviewUndoSnapshot(queue, card, rating, elapsedSec)).takeLast(12)
+        val snapId = ++snapshotSeq
+        onCommitReviewAttempt(
+            card.id,
+            rating,
+            item.attemptType,
+            actionDateKey,
+            settings.intervalMultiplier,
+            settings.masteryThresholdDays,
+            elapsedSec,
+        ) { dbPrevCard, _ ->
+            if (dbPrevCard != null) {
+                undoStack = undoStack.map { snap ->
+                    if (snap.snapshotId == snapId) snap.copy(previousCard = dbPrevCard) else snap
+                }
+            }
+        }
+
+        undoStack = (undoStack + ReviewUndoSnapshot(
+            snapshotId = snapId,
+            previousQueue = queue,
+            previousMissedWordIds = prevMissed,
+            previousCard = card,
+            rating = rating,
+            mutatedSchedule = previewRes.mutatesSchedule,
+            incrementedReviewed = !previewRes.shouldRequeueInSession,
+            originalDateKey = actionDateKey,
+            studySecondsDelta = elapsedSec,
+        )).takeLast(12)
+
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
@@ -230,14 +313,22 @@ fun ReviewScreen(
     }
 
     fun handleUndo() {
+        if (deckPhase != DeckPhase.IDLE) return
         val last = undoStack.lastOrNull() ?: return
-        speechEngine.stopAll()
+        speechEngine.stopAll(AudioOwner.REVIEW)
         promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
-        onUndoReviewRating(last.previousCard, last.rating, last.studySecondsDelta)
-        if (last.rating == ReviewRating.KNOWN) {
+        onUndoReviewAttempt(
+            last.previousCard,
+            last.rating,
+            last.mutatedSchedule,
+            last.originalDateKey,
+            last.studySecondsDelta,
+        )
+        if (last.incrementedReviewed) {
             reviewedInSession = max(0, reviewedInSession - 1)
         }
+        missedWordIds = last.previousMissedWordIds
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
@@ -409,6 +500,17 @@ fun ReviewScreen(
                     )
                 }
             } else {
+                val statusColorForItem = when (currentItem.attemptType) {
+                    ReviewAttemptType.DUE -> palette.review
+                    ReviewAttemptType.RETRY -> palette.warn
+                    ReviewAttemptType.DRILL -> palette.learn
+                }
+                val statusSoftForItem = when (currentItem.attemptType) {
+                    ReviewAttemptType.DUE -> palette.reviewSoft
+                    ReviewAttemptType.RETRY -> palette.warnSoft
+                    ReviewAttemptType.DRILL -> palette.learnSoft
+                }
+
                 // FIXED FULL-HEIGHT CARD DECK — exact same frame before & after reveal!
                 Box(
                     modifier = Modifier
@@ -424,13 +526,15 @@ fun ReviewScreen(
                         accentColor = palette.review,
                         leftLabel = "下一词",
                         rightLabel = "上一词",
+                        onPhaseChange = { deckPhase = it },
                         onSwipeLeft = { browseCard(forward = true) },
                         onSwipeRight = { browseCard(forward = false) },
                         nextCardContent = nextCard?.let { nc ->
+                            val nItem = nextItem!!
                             {
                                 NextCardFrontPreview(
                                     card = nc,
-                                    statusLabel = formatCardStatusLabel(nc),
+                                    statusLabel = formatItemStatusLabel(nc, nItem),
                                     statusColor = palette.review,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
@@ -438,10 +542,11 @@ fun ReviewScreen(
                             }
                         },
                         prevCardContent = prevCard?.let { pc ->
+                            val pItem = prevItem!!
                             {
                                 NextCardFrontPreview(
                                     card = pc,
-                                    statusLabel = formatCardStatusLabel(pc),
+                                    statusLabel = formatItemStatusLabel(pc, pItem),
                                     statusColor = palette.review,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
@@ -462,7 +567,11 @@ fun ReviewScreen(
                                             revealed = true
                                             speechEngine.playChime("flip")
                                             if (studyMode == StudyMode.ZH_TO_EN) {
-                                                speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                                speechEngine.speakPronunciation(
+                                                    word = currentCard.word,
+                                                    pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                    owner = AudioOwner.REVIEW,
+                                                )
                                             }
                                         }
                                     } else Modifier
@@ -471,9 +580,9 @@ fun ReviewScreen(
                         ) {
                             CardMetaBar(
                                 card = currentCard,
-                                statusLabel = formatCardStatusLabel(currentCard),
-                                statusColor = palette.review,
-                                statusSoft = palette.reviewSoft,
+                                statusLabel = formatItemStatusLabel(currentCard, currentItem),
+                                statusColor = statusColorForItem,
+                                statusSoft = statusSoftForItem,
                                 onToggleStar = { onToggleStar(currentCard) },
                                 onSaveNote = { onSaveNote(currentCard, it) },
                                 onEditCard = { onEditCard(currentCard) },
@@ -509,6 +618,7 @@ fun ReviewScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    audioOwner = AudioOwner.REVIEW,
                                                 )
                                                 Spacer(Modifier.height(36.dp))
                                                 Text(
@@ -544,6 +654,7 @@ fun ReviewScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    audioOwner = AudioOwner.REVIEW,
                                                 )
                                                 Spacer(Modifier.height(20.dp))
                                                 QuizPromptBlock(
@@ -560,7 +671,11 @@ fun ReviewScreen(
                                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     FilledIconButton(
                                                         onClick = {
-                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                                            speechEngine.speakPronunciation(
+                                                                word = currentCard.word,
+                                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                                owner = AudioOwner.REVIEW,
+                                                            )
                                                         },
                                                         modifier = Modifier.size(62.dp),
                                                         colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.review),
@@ -569,7 +684,12 @@ fun ReviewScreen(
                                                     }
                                                     FilledTonalButton(
                                                         onClick = {
-                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull(), slow = true)
+                                                            speechEngine.speakPronunciation(
+                                                                word = currentCard.word,
+                                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                                slow = true,
+                                                                owner = AudioOwner.REVIEW,
+                                                            )
                                                         },
                                                         shape = RoundedCornerShape(999.dp),
                                                     ) { Text("慢读") }
@@ -625,6 +745,7 @@ fun ReviewScreen(
                                             card = currentCard,
                                             speechEngine = speechEngine,
                                             speechLang = settings.speechLang,
+                                            audioOwner = AudioOwner.REVIEW,
                                         )
                                         Spacer(Modifier.height(14.dp))
 
@@ -654,13 +775,27 @@ fun ReviewScreen(
                     }
                 }
 
-                // FIXED-HEIGHT PINNED BOTTOM BAR (never resizes card!)
+                // Honest SRS subtitles based on DUE vs RETRY vs DRILL + font-scale-safe min-height bar
                 val keepDays = max(1, currentCard.intervalDays)
                 val nextKnownDays = SrsEngine.calcNextInterval(currentCard.intervalDays, settings.intervalMultiplier)
-                val knownSub = if (nextKnownDays >= settings.masteryThresholdDays) {
-                    "${nextKnownDays}天 · 掌握"
-                } else {
-                    "×${settings.intervalMultiplier} → ${nextKnownDays}天后"
+                val forgotSub = when (currentItem.attemptType) {
+                    ReviewAttemptType.DUE -> "1天 · 重练"
+                    ReviewAttemptType.RETRY -> "继续重练"
+                    ReviewAttemptType.DRILL -> "稍后再练"
+                }
+                val fuzzySub = when (currentItem.attemptType) {
+                    ReviewAttemptType.DUE -> "维持 ${keepDays} 天"
+                    ReviewAttemptType.RETRY -> "继续重练"
+                    ReviewAttemptType.DRILL -> "稍后再练"
+                }
+                val knownSub = when (currentItem.attemptType) {
+                    ReviewAttemptType.DUE -> if (nextKnownDays >= settings.masteryThresholdDays) {
+                        "${nextKnownDays}天 · 掌握"
+                    } else {
+                        "×${settings.intervalMultiplier} → ${nextKnownDays}天后"
+                    }
+                    ReviewAttemptType.RETRY -> "完成本轮"
+                    ReviewAttemptType.DRILL -> "通过本词"
                 }
 
                 Surface(color = palette.surface, modifier = Modifier.fillMaxWidth()) {
@@ -671,22 +806,27 @@ fun ReviewScreen(
                             transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(90)) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(72.dp)
+                                .heightIn(min = 72.dp)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             label = "review_bottom_bar",
                         ) { isRevealed ->
                             if (!isRevealed) {
                                 Button(
+                                    enabled = deckPhase == DeckPhase.IDLE,
                                     onClick = {
                                         revealed = true
                                         speechEngine.playChime("flip")
                                         if (studyMode == StudyMode.ZH_TO_EN) {
-                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                            speechEngine.speakPronunciation(
+                                                word = currentCard.word,
+                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                owner = AudioOwner.REVIEW,
+                                            )
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.review),
                                     shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                 ) {
                                     Text(
                                         text = if (studyMode == StudyMode.ZH_TO_EN) "核对英文与发音" else "核对释义与例句",
@@ -696,51 +836,54 @@ fun ReviewScreen(
                                 }
                             } else {
                                 Row(
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     FilledTonalButton(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleRating(ReviewRating.FORGOT) },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = palette.dangerSoft,
                                             contentColor = palette.danger,
                                         ),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                        modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("不记得", fontWeight = FontWeight.Bold)
-                                            Text("1天 · 重练", style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f))
+                                            Text("不记得", fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(forgotSub, style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f), maxLines = 1)
                                         }
                                     }
 
                                     FilledTonalButton(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleRating(ReviewRating.FUZZY) },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = palette.warnSoft,
                                             contentColor = palette.warn,
                                         ),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                        modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("有点模糊", fontWeight = FontWeight.Bold)
-                                            Text("维持 ${keepDays} 天", style = MaterialTheme.typography.labelSmall, color = palette.warn.copy(alpha = 0.8f))
+                                            Text("有点模糊", fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(fuzzySub, style = MaterialTheme.typography.labelSmall, color = palette.warn.copy(alpha = 0.8f), maxLines = 1)
                                         }
                                     }
 
                                     Button(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleRating(ReviewRating.KNOWN) },
                                         colors = ButtonDefaults.buttonColors(containerColor = palette.ok),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1.3f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 6.dp),
+                                        modifier = Modifier.weight(1.3f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("记得", color = Color.White, fontWeight = FontWeight.Bold)
-                                            Text(knownSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.9f))
+                                            Text("记得", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(knownSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.9f), maxLines = 1)
                                         }
                                     }
                                 }
@@ -761,7 +904,13 @@ fun ReviewScreen(
             title = { Text(relCard.word, style = MaterialTheme.typography.headlineSmall) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PhoneticPillsRow(card = relCard, speechEngine = speechEngine, speechLang = settings.speechLang, centered = false)
+                    PhoneticPillsRow(
+                        card = relCard,
+                        speechEngine = speechEngine,
+                        speechLang = settings.speechLang,
+                        centered = false,
+                        audioOwner = AudioOwner.PREVIEW,
+                    )
                     Text(relCard.meaning, style = MaterialTheme.typography.bodyMedium)
                 }
             },

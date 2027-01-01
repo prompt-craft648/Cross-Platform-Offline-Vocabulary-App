@@ -28,7 +28,7 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Bundle Offline Piper VITS Neural Model & 126k US IPA Dictionary
+      - name: Bundle & Verify Offline Piper VITS Neural Model + 126k US IPA Lexicon
         run: |
           mkdir -p app/src/main/assets/tts
 
@@ -41,28 +41,37 @@ jobs:
             "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json" \
             -o app/src/main/assets/tts/en_US-lessac-medium.onnx.json
 
+          echo "Verifying SHA-256 checksums of neural voice assets..."
+          echo "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f  app/src/main/assets/tts/en_US-lessac-medium.onnx" | sha256sum -c -
+          echo "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0  app/src/main/assets/tts/en_US-lessac-medium.onnx.json" | sha256sum -c -
+
           echo "Downloading 126k American English IPA lexicon..."
           curl -fsSL --retry 4 --retry-delay 3 \
             "https://raw.githubusercontent.com/open-dict-data/ipa-dict/master/data/en_US.txt" \
             | gzip -9 > app/src/main/assets/tts/en_us_ipa.tsv.gz
 
           ls -lh app/src/main/assets/tts/
-          # Sanity check asset sizes
-          test $(stat -c%s app/src/main/assets/tts/en_US-lessac-medium.onnx) -gt 50000000
-          test $(stat -c%s app/src/main/assets/tts/en_US-lessac-medium.onnx.json) -gt 1000
           test $(stat -c%s app/src/main/assets/tts/en_us_ipa.tsv.gz) -gt 500000
 
-      - name: Verify Zero Runtime Network Permissions or External URLs
+      - name: Verify Zero Runtime Network Permissions, allowBackup=false, and Zero System TTS
         run: |
           if grep -rn "android.permission.INTERNET" app/src/main/AndroidManifest.xml; then
             echo "ERROR: INTERNET permission must not be requested!"
+            exit 1
+          fi
+          if ! grep -rn 'android:allowBackup="false"' app/src/main/AndroidManifest.xml; then
+            echo "ERROR: android:allowBackup=\"false\" must be set!"
+            exit 1
+          fi
+          if grep -rn "android.speech.tts.TextToSpeech" app/src/main/java/; then
+            echo "ERROR: System TextToSpeech fallback must not exist!"
             exit 1
           fi
           if grep -rnE "https?://" app/src/main/java/; then
             echo "ERROR: Runtime Kotlin source must contain zero external URLs!"
             exit 1
           fi
-          echo "Verified: 100% offline Android app (zero INTERNET permission, zero runtime URLs)."
+          echo "Verified: 100% offline Android app (zero INTERNET, allowBackup=false, zero system TTS, zero runtime URLs)."
 
       - name: Run Unit Tests
         run: |
@@ -77,7 +86,28 @@ jobs:
             exit $RC
           fi
 
-      - name: Build Signed Installable Offline APK
+      - name: Check Release Signing Configuration
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
+            echo "Persistent release keystore configured."
+          else
+            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; building debug preview artifact only (preventing unsafe ephemeral-key Release overwrite)."
+          fi
+
+      - name: Build Signed Release APK (Persistent Keystore)
+        if: steps.signing.outputs.has_release_key == 'true'
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release-keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
           set +e
           gradle assembleRelease --no-daemon --stacktrace > build_apk.log 2>&1
@@ -89,21 +119,54 @@ jobs:
             done
             exit $RC
           fi
-
-      - name: Prepare Release APK Artifacts
-        run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/beizeng-wordapp-offline-neural.apk
-          ls -lh dist/
+
+      - name: Build Debug Preview APK (Fallback when Release Keystore Not Configured)
+        if: steps.signing.outputs.has_release_key != 'true'
+        run: |
+          set +e
+          gradle assembleDebug --no-daemon --stacktrace > build_apk.log 2>&1
+          RC=$?
+          cat build_apk.log
+          if [ $RC -ne 0 ]; then
+            grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed|error:" build_apk.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/beizeng-wordapp-debug-preview.apk
+
+      - name: Verify 16KB Page Alignment & Native ELF Segments
+        run: |
+          APK_PATH=$(ls dist/*.apk | head -n 1)
+          echo "Inspecting $APK_PATH ..."
+          ZIPALIGN=$(ls -d ${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/*/zipalign | sort -V | tail -n 1)
+          "$ZIPALIGN" -c -P 16 4 "$APK_PATH"
+          echo "zipalign 16KB page alignment check PASSED!"
+          TMP_SO="$RUNNER_TEMP/so_check"
+          rm -rf "$TMP_SO" && mkdir -p "$TMP_SO"
+          unzip -q "$APK_PATH" "lib/arm64-v8a/*.so" -d "$TMP_SO"
+          for so in "$TMP_SO"/lib/arm64-v8a/*.so; do
+            echo "Checking ELF LOAD alignment for $(basename "$so"):"
+            readelf -lW "$so" | grep "LOAD"
+            if readelf -lW "$so" | grep "LOAD" | grep -Ev "0x(4000|8000|10000|20000|200000)"; then
+              echo "ERROR: $(basename "$so") has LOAD segment not aligned to >= 16KB!"
+              exit 1
+            fi
+          done
+          echo "All arm64-v8a .so libraries verified 16KB page-aligned!"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: beizeng-wordapp-android-apk
-          path: dist/beizeng-wordapp-offline-neural.apk
+          path: dist/*.apk
           retention-days: 90
 
-      - name: Publish Direct-Download GitHub Release
+      - name: Publish Direct-Download GitHub Release (Signed Release Only)
+        if: steps.signing.outputs.has_release_key == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-latest
@@ -111,11 +174,9 @@ jobs:
           body: |
             ### 倍增词典 — 原生 Android 离线神经语音版
 
-            - **根源解决发音痛点**：内置 Microsoft ONNX Runtime + Piper VITS (`en_US-lessac-medium`) 神经网络人声与 126,000 词美式 IPA 音标库，**直接按音标合成人声**，彻底告别 `"to record"` / `"a record"` 拼接黑科技！
-            - **100% 纯本地离线**：不申请 `INTERNET` 联网权限，飞行模式下完整可用；内置 4 套 110 词精品词书，支持 CSV / TSV / TXT / JSON 本地导入与网页版备份互通。
-            - **蓝牙耳机防吞音 + 锁屏随身电台**：原生 `AudioTrack` -90 dBFS 保活链路 + 冷起播缓冲 + `ForegroundService` + `MediaSessionCompat` 锁屏/耳机线控磨耳朵。
+            - **根源解决发音痛点**：内置 Microsoft ONNX Runtime 1.22（16KB 页对齐）+ Piper VITS (`en_US-lessac-medium`) 神经网络人声与 126,000 词美式 IPA 音标库，**直接按音标合成人声**，彻底告别 `"to record"` / `"a record"` 拼接黑科技！
+            - **100% 纯本地离线**：不申请 `INTERNET` 联网权限，`allowBackup="false"`，飞行模式下完整可用；支持 CSV / TSV / TXT / JSON 本地导入与严格校验的离线备份互通。
+            - **蓝牙耳机防吞音 + 锁屏随身电台**：原生 `AudioTrack` -90 dBFS 保活链路 + 断连自动静音暂停 + `ForegroundService` + `MediaSessionCompat` 锁屏/耳机线控磨耳朵。
             - **清晰双模块**：严格分离「学习新词（轮内递增巩固）」与「智能复习（×1.5 倍增间隔）」。
-
-            直接下载下方 `beizeng-wordapp-offline-neural.apk` 传至 Android 手机安装即可（无需配置任何语音包）。
           files: dist/beizeng-wordapp-offline-neural.apk
           make_latest: true

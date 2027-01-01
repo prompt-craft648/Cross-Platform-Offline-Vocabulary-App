@@ -1,32 +1,36 @@
 package com.beizeng.wordapp.audio
 
 import android.content.Context
-import android.os.Bundle
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import com.beizeng.wordapp.model.AppSettings
 import com.beizeng.wordapp.model.PronunciationEntry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.resume
+
+enum class AudioOwner {
+    NONE,
+    STUDY,
+    REVIEW,
+    RADIO,
+    PREVIEW,
+}
 
 data class SpeechEngineStatus(
     val neuralReady: Boolean = false,
     val neuralLoading: Boolean = true,
-    val systemTtsReady: Boolean = false,
     val bluetoothConnected: Boolean = false,
-    val activeEngineLabel: String = "正在加载离线神经语音引擎...",
+    val errorMessage: String? = null,
+    val activeEngineLabel: String = "正在加载离线 IPA 神经语音引擎...",
 )
 
 /**
- * Root-level unified offline speech facade with strict monotonic generation tokens:
- * - Switching to a new word immediately cuts off old AudioTrack & cancels stale prewarm/synthesis
- * - Stale synthesis can NEVER play over or swallow a newly selected word
+ * 100% pure offline IPA neural speech engine with strict AudioOwner arbitration (P0-08, P0-09):
+ * - ZERO system TextToSpeech silent fallback (strictly preserves pure direct-IPA offline redline!)
+ * - Whenever foreground Study/Review/Preview claims audio, any active Walkman Radio is cleanly paused
+ *   so radio UI/notification NEVER lies about playing while muted.
+ * - Monotonic `speechGen` guarantees switching cards immediately cuts old audio and never skips new words.
  */
 class SpeechEngine(context: Context) {
 
@@ -37,35 +41,56 @@ class SpeechEngine(context: Context) {
     val phonemizer = EnglishIpaPhonemizer(appContext)
     val player = BluetoothAudioPlayer(appContext)
 
-    private var androidTts: TextToSpeech? = null
-    @Volatile
-    private var androidTtsReady = false
-
     private val speechGen = AtomicLong(0L)
     private var currentSpeakJob: Job? = null
     private var prewarmJob: Job? = null
     private var currentSettings = AppSettings()
 
+    @Volatile
+    var currentOwner: AudioOwner = AudioOwner.NONE
+        private set
+
+    @Volatile
+    private var radioPreemptListener: (() -> Unit)? = null
+
     private val _status = MutableStateFlow(SpeechEngineStatus())
     val status: StateFlow<SpeechEngineStatus> = _status.asStateFlow()
 
     init {
-        initAndroidTts()
+        player.setListeners(
+            onFocusLost = {
+                if (currentOwner == AudioOwner.RADIO) {
+                    radioPreemptListener?.invoke()
+                }
+            },
+            onBecomingNoisy = {
+                if (currentOwner == AudioOwner.RADIO) {
+                    radioPreemptListener?.invoke()
+                }
+            },
+            onDeviceChanged = { refreshStatus() },
+        )
+        initOfflineEngine(forceRetry = false)
+    }
+
+    private fun initOfflineEngine(forceRetry: Boolean) {
         scope.launch {
-            val ok = piper.initialize()
-            phonemizer.ensureLoaded()
+            refreshStatus(neuralReady = piper.isAvailable, neuralLoading = true)
+            val ok = piper.initialize(forceRetry = forceRetry)
+            // Load 126k lexicon asynchronously after Piper is ready so first word speaks immediately
+            if (ok) {
+                launch(Dispatchers.IO) { phonemizer.ensureLoaded() }
+            }
             refreshStatus(neuralReady = ok, neuralLoading = false)
         }
     }
 
-    private fun initAndroidTts() {
-        androidTts = TextToSpeech(appContext) { code ->
-            androidTtsReady = (code == TextToSpeech.SUCCESS)
-            if (androidTtsReady) {
-                androidTts?.language = Locale.US
-            }
-            refreshStatus()
-        }
+    fun retryInitialize() {
+        initOfflineEngine(forceRetry = true)
+    }
+
+    fun setRadioPreemptListener(listener: (() -> Unit)?) {
+        radioPreemptListener = listener
     }
 
     fun updateSettings(settings: AppSettings) {
@@ -87,18 +112,17 @@ class SpeechEngine(context: Context) {
         neuralLoading: Boolean = !piper.initAttempted,
     ) {
         val bt = player.isBluetoothOutputConnected()
-        val useNeural = currentSettings.useNeuralVoice && neuralReady
+        val err = if (!neuralLoading && !neuralReady) piper.lastError ?: "离线语音引擎初始化失败" else null
         val label = when {
             neuralLoading -> "正在初始化离线 IPA 神经语音引擎..."
-            useNeural -> "离线神经网络人声就绪（22kHz · IPA 直出，无 to/a）"
-            androidTtsReady -> "Android 系统离线语音就绪"
-            else -> "语音引擎初始化中..."
+            neuralReady -> "离线神经网络人声就绪（22kHz · 纯 IPA 直出）"
+            else -> "离线语音初始化失败（点击重试）"
         }
         _status.value = SpeechEngineStatus(
             neuralReady = neuralReady,
             neuralLoading = neuralLoading,
-            systemTtsReady = androidTtsReady,
             bluetoothConnected = bt,
+            errorMessage = err,
             activeEngineLabel = label,
         )
     }
@@ -107,93 +131,124 @@ class SpeechEngine(context: Context) {
         player.playChime(type, currentSettings.soundEffects)
     }
 
-    /**
-     * Synchronously invalidates and stops ALL active speech & background prewarm.
-     */
-    fun stopAll() {
+    private fun claimOwnership(owner: AudioOwner) {
+        if (currentOwner == AudioOwner.RADIO && owner != AudioOwner.RADIO) {
+            radioPreemptListener?.invoke()
+        }
+        currentOwner = owner
+    }
+
+    fun stopAll(owner: AudioOwner = AudioOwner.NONE) {
+        if (owner != AudioOwner.RADIO && currentOwner == AudioOwner.RADIO && owner != AudioOwner.NONE) {
+            radioPreemptListener?.invoke()
+        }
         speechGen.incrementAndGet()
         currentSpeakJob?.cancel()
         currentSpeakJob = null
         prewarmJob?.cancel()
         prewarmJob = null
         player.stopPlayback()
-        runCatching { androidTts?.stop() }
+        if (owner == AudioOwner.NONE || currentOwner == owner) {
+            currentOwner = AudioOwner.NONE
+        }
     }
 
     /**
-     * Fire-and-forget pronunciation playback for flashcards and word lists.
-     * Immediately interrupts any previous speech so rapid switching never bleeds or skips.
+     * Stop ONLY foreground study/preview playback without silently killing an active background Radio.
      */
+    fun stopForegroundIfActive() {
+        if (currentOwner != AudioOwner.RADIO) {
+            stopAll(currentOwner)
+        }
+    }
+
     fun speakPronunciation(
         word: String,
         pron: PronunciationEntry? = null,
         slow: Boolean = false,
+        owner: AudioOwner = AudioOwner.STUDY,
     ) {
+        claimOwnership(owner)
         val myGen = speechGen.incrementAndGet()
         currentSpeakJob?.cancel()
         prewarmJob?.cancel()
         player.stopPlayback()
-        runCatching { androidTts?.stop() }
 
         currentSpeakJob = scope.launch {
-            speakPronunciationInternal(
-                word = word,
-                pron = pron,
-                rateOverride = null,
-                slow = slow,
-                expectedGen = myGen,
-            )
-        }
-    }
-
-    fun speakSentence(sentence: String, slow: Boolean = false) {
-        val myGen = speechGen.incrementAndGet()
-        currentSpeakJob?.cancel()
-        prewarmJob?.cancel()
-        player.stopPlayback()
-        runCatching { androidTts?.stop() }
-
-        currentSpeakJob = scope.launch {
-            speakSentenceInternal(
-                sentence = sentence,
-                rateOverride = null,
-                slow = slow,
-                expectedGen = myGen,
-            )
+            speakPronunciationInternal(word, pron, rateOverride = null, slow = slow, expectedGen = myGen)
         }
     }
 
     /**
-     * Background pre-synthesis so tapping an example speaker button plays instantly (0ms wait).
-     * Automatically yields/cancels whenever user starts speaking or switches cards.
+     * P2 Micro-innovation: Long-press any multi-POS word pill to hear Noun -> 350ms -> Verb contrast!
      */
-    fun prewarmSentence(sentence: String) {
-        val trimmed = sentence.trim()
-        if (trimmed.isEmpty() || !currentSettings.useNeuralVoice) return
-        val capturedGen = speechGen.get()
+    fun speakHeteronymContrast(
+        word: String,
+        prons: List<PronunciationEntry>,
+        owner: AudioOwner = AudioOwner.STUDY,
+        onStepIndex: (Int?) -> Unit = {},
+    ) {
+        if (prons.isEmpty()) return
+        claimOwnership(owner)
+        val myGen = speechGen.incrementAndGet()
+        currentSpeakJob?.cancel()
         prewarmJob?.cancel()
-        prewarmJob = scope.launch(Dispatchers.Default) {
-            delay(180L) // Let any active word audio start cleanly first
-            if (speechGen.get() != capturedGen) return@launch
-            if (piper.initialize() && speechGen.get() == capturedGen) {
-                val ipa = phonemizer.sentenceToPiperIpa(trimmed)
-                if (ipa.isNotBlank() && speechGen.get() == capturedGen) {
-                    piper.synthesizePiperIpa(ipa, speed = currentSettings.speechRate.coerceIn(0.6f, 1.4f))
+        player.stopPlayback()
+
+        currentSpeakJob = scope.launch {
+            try {
+                for (i in prons.indices) {
+                    if (speechGen.get() != myGen) return@launch
+                    onStepIndex(i)
+                    val res = speakPronunciationInternal(word, prons[i], rateOverride = null, slow = false, expectedGen = myGen)
+                    if (res !is PlaybackResult.Completed || speechGen.get() != myGen) return@launch
+                    if (i + 1 < prons.size) delay(350L)
                 }
+            } finally {
+                if (speechGen.get() == myGen) onStepIndex(null)
             }
         }
     }
 
-    /**
-     * Suspending pronunciation playback for Walkman Radio.
-     * Returns `true` ONLY if playback completed naturally without being stopped/interrupted.
-     */
+    fun speakSentence(
+        sentence: String,
+        slow: Boolean = false,
+        owner: AudioOwner = AudioOwner.STUDY,
+    ) {
+        claimOwnership(owner)
+        val myGen = speechGen.incrementAndGet()
+        currentSpeakJob?.cancel()
+        prewarmJob?.cancel()
+        player.stopPlayback()
+
+        currentSpeakJob = scope.launch {
+            speakSentenceInternal(sentence, rateOverride = null, slow = slow, expectedGen = myGen)
+        }
+    }
+
+    fun prewarmSentence(sentence: String) {
+        val trimmed = sentence.trim()
+        if (trimmed.isEmpty() || !piper.isAvailable) return
+        val capturedGen = speechGen.get()
+        prewarmJob?.cancel()
+        prewarmJob = scope.launch(Dispatchers.Default) {
+            delay(220L)
+            if (speechGen.get() != capturedGen) return@launch
+            val ipa = phonemizer.sentenceToPiperIpa(trimmed, currentSettings.speechLang)
+            if (ipa.isNotBlank() && speechGen.get() == capturedGen) {
+                piper.synthesizePiperIpa(ipa, speed = currentSettings.speechRate.coerceIn(0.6f, 1.4f))
+            }
+        }
+    }
+
     suspend fun speakPronunciationAndWait(
         word: String,
         pron: PronunciationEntry? = null,
         rateOverride: Float? = null,
         slow: Boolean = false,
-    ): Boolean {
+        owner: AudioOwner = AudioOwner.RADIO,
+    ): PlaybackResult {
+        claimOwnership(owner)
         val myGen = speechGen.incrementAndGet()
         prewarmJob?.cancel()
         return speakPronunciationInternal(word, pron, rateOverride, slow, expectedGen = myGen)
@@ -203,7 +258,9 @@ class SpeechEngine(context: Context) {
         sentence: String,
         rateOverride: Float? = null,
         slow: Boolean = false,
-    ): Boolean {
+        owner: AudioOwner = AudioOwner.RADIO,
+    ): PlaybackResult {
+        claimOwnership(owner)
         val myGen = speechGen.incrementAndGet()
         prewarmJob?.cancel()
         return speakSentenceInternal(sentence, rateOverride, slow, expectedGen = myGen)
@@ -215,36 +272,36 @@ class SpeechEngine(context: Context) {
         rateOverride: Float?,
         slow: Boolean,
         expectedGen: Long,
-    ): Boolean {
-        if (speechGen.get() != expectedGen) return false
+    ): PlaybackResult {
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
         val settings = currentSettings
         val baseRate = rateOverride ?: settings.speechRate
         val effectiveRate = if (slow) (baseRate * 0.72f).coerceIn(0.6f, 0.8f) else baseRate.coerceIn(0.6f, 1.4f)
         val rawIpa = pron?.displayIpa(settings.speechLang)?.takeIf { it.isNotBlank() }
 
-        if (settings.useNeuralVoice && piper.initialize()) {
-            if (speechGen.get() != expectedGen) return false
-            val piperIpa = if (rawIpa != null) {
-                IpaToPiperMapper.normalizeToPiperIpa(rawIpa)
-            } else {
-                phonemizer.sentenceToPiperIpa(word)
-            }
-            if (piperIpa.isNotBlank()) {
-                val synth = piper.synthesizePiperIpa(piperIpa, speed = effectiveRate)
-                if (synth != null) {
-                    if (speechGen.get() != expectedGen) return false
-                    return player.playPcm(
-                        pcm = synth.pcm,
-                        sampleRate = synth.sampleRate,
-                        bluetoothKeepAlive = settings.bluetoothKeepAlive,
-                        bluetoothPreRollMs = settings.bluetoothPreRollMs,
-                    )
-                }
-            }
+        if (!piper.initialize()) {
+            refreshStatus(neuralReady = false, neuralLoading = false)
+            return PlaybackResult.Failed("offline_piper_unavailable")
         }
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
 
-        if (speechGen.get() != expectedGen) return false
-        return speakWithAndroidTtsAndWait(word, settings.speechLang, effectiveRate, expectedGen)
+        val piperIpa = if (rawIpa != null) {
+            IpaToPiperMapper.normalizeToPiperIpa(rawIpa, settings.speechLang)
+        } else {
+            phonemizer.sentenceToPiperIpa(word, settings.speechLang)
+        }
+        if (piperIpa.isBlank()) return PlaybackResult.Failed("empty_ipa")
+
+        val synth = piper.synthesizePiperIpa(piperIpa, speed = effectiveRate)
+            ?: return PlaybackResult.Failed("synthesis_failed")
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
+
+        return player.playPcm(
+            pcm = synth.pcm,
+            sampleRate = synth.sampleRate,
+            bluetoothKeepAlive = settings.bluetoothKeepAlive,
+            bluetoothPreRollMs = settings.bluetoothPreRollMs,
+        )
     }
 
     private suspend fun speakSentenceInternal(
@@ -252,81 +309,38 @@ class SpeechEngine(context: Context) {
         rateOverride: Float?,
         slow: Boolean,
         expectedGen: Long,
-    ): Boolean {
+    ): PlaybackResult {
         val trimmed = sentence.trim()
-        if (trimmed.isEmpty() || speechGen.get() != expectedGen) return false
+        if (trimmed.isEmpty()) return PlaybackResult.Failed("empty_sentence")
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
         val settings = currentSettings
         val baseRate = rateOverride ?: settings.speechRate
         val effectiveRate = if (slow) (baseRate * 0.75f).coerceIn(0.6f, 0.85f) else baseRate.coerceIn(0.6f, 1.4f)
 
-        if (settings.useNeuralVoice && piper.initialize()) {
-            if (speechGen.get() != expectedGen) return false
-            val piperIpa = phonemizer.sentenceToPiperIpa(trimmed)
-            if (piperIpa.isNotBlank()) {
-                val synth = piper.synthesizePiperIpa(piperIpa, speed = effectiveRate)
-                if (synth != null) {
-                    if (speechGen.get() != expectedGen) return false
-                    return player.playPcm(
-                        pcm = synth.pcm,
-                        sampleRate = synth.sampleRate,
-                        bluetoothKeepAlive = settings.bluetoothKeepAlive,
-                        bluetoothPreRollMs = settings.bluetoothPreRollMs,
-                    )
-                }
-            }
+        if (!piper.initialize()) {
+            refreshStatus(neuralReady = false, neuralLoading = false)
+            return PlaybackResult.Failed("offline_piper_unavailable")
         }
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
 
-        if (speechGen.get() != expectedGen) return false
-        return speakWithAndroidTtsAndWait(trimmed, settings.speechLang, effectiveRate, expectedGen)
-    }
+        val piperIpa = phonemizer.sentenceToPiperIpa(trimmed, settings.speechLang)
+        if (piperIpa.isBlank()) return PlaybackResult.Failed("empty_ipa")
 
-    private suspend fun speakWithAndroidTtsAndWait(
-        text: String,
-        lang: String,
-        rate: Float,
-        expectedGen: Long,
-    ): Boolean {
-        val tts = androidTts ?: return false
-        if (!androidTtsReady || speechGen.get() != expectedGen) return false
+        val synth = piper.synthesizePiperIpa(piperIpa, speed = effectiveRate)
+            ?: return PlaybackResult.Failed("synthesis_failed")
+        if (speechGen.get() != expectedGen) return PlaybackResult.Interrupted
 
-        if (currentSettings.bluetoothKeepAlive && player.isBluetoothOutputConnected()) {
-            val wasWarm = player.isKeepAliveWarm()
-            player.ensureKeepAlive(true)
-            if (!wasWarm && currentSettings.bluetoothPreRollMs > 0) {
-                delay(currentSettings.bluetoothPreRollMs.toLong())
-            }
-        }
-        if (speechGen.get() != expectedGen) return false
-
-        return suspendCancellableCoroutine { cont ->
-            val uttId = "utt-${UUID.randomUUID()}"
-            tts.language = if (lang == "en-GB") Locale.UK else Locale.US
-            tts.setSpeechRate(rate)
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
-                    if (utteranceId == uttId && cont.isActive) {
-                        cont.resume(speechGen.get() == expectedGen)
-                    }
-                }
-                @Deprecated("Deprecated in Android API")
-                override fun onError(utteranceId: String?) {
-                    if (utteranceId == uttId && cont.isActive) cont.resume(false)
-                }
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    if (utteranceId == uttId && cont.isActive) cont.resume(false)
-                }
-            })
-            cont.invokeOnCancellation { runCatching { tts.stop() } }
-            val params = Bundle()
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, uttId)
-        }
+        return player.playPcm(
+            pcm = synth.pcm,
+            sampleRate = synth.sampleRate,
+            bluetoothKeepAlive = settings.bluetoothKeepAlive,
+            bluetoothPreRollMs = settings.bluetoothPreRollMs,
+        )
     }
 
     fun release() {
         stopAll()
-        player.stopKeepAlive()
+        player.release()
         piper.close()
-        runCatching { androidTts?.shutdown() }
     }
 }

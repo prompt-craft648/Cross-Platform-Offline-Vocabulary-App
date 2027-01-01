@@ -1,7 +1,9 @@
 package com.beizeng.wordapp.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,12 +24,13 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.model.AppSettings
 import com.beizeng.wordapp.model.WordCard
 import com.beizeng.wordapp.ui.theme.WordAppTheme
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun PhoneticPillsRow(
     card: WordCard,
@@ -36,12 +39,16 @@ fun PhoneticPillsRow(
     activePronIndex: Int? = null,
     showSlowButton: Boolean = true,
     centered: Boolean = true,
+    audioOwner: AudioOwner = AudioOwner.STUDY,
     modifier: Modifier = Modifier,
 ) {
     val palette = WordAppTheme.palette
     val prons = remember(card.id, card.pronunciations, card.phonetic) {
         card.effectivePronunciations()
     }
+    // Track last selected pronunciation so "慢读" plays the exact selected POS variant (P1-04 #9)!
+    var selectedPronIndex by remember(card.id) { mutableIntStateOf(0) }
+    var contrastPlayingIndex by remember(card.id) { mutableStateOf<Int?>(null) }
 
     FlowRow(
         modifier = modifier.fillMaxWidth(),
@@ -52,7 +59,9 @@ fun PhoneticPillsRow(
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = palette.learnSoft,
-                modifier = Modifier.clickable { speechEngine.speakPronunciation(card.word, null, slow = false) },
+                modifier = Modifier.clickable {
+                    speechEngine.speakPronunciation(card.word, null, slow = false, owner = audioOwner)
+                },
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -70,14 +79,34 @@ fun PhoneticPillsRow(
             }
         } else {
             prons.forEachIndexed { idx, pron ->
-                val isActive = activePronIndex == idx
+                val isPlaying = (activePronIndex ?: contrastPlayingIndex) == idx
+                val isSelected = prons.size > 1 && selectedPronIndex == idx && !isPlaying
                 val ipa = pron.displayIpa(speechLang)
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (isActive) palette.learn else palette.surfaceSubtle,
-                    modifier = Modifier.clickable {
-                        speechEngine.speakPronunciation(card.word, pron, slow = false)
+                    color = when {
+                        isPlaying -> palette.learn
+                        isSelected -> palette.learnSoft
+                        else -> palette.surfaceSubtle
                     },
+                    modifier = Modifier.combinedClickable(
+                        onClick = {
+                            selectedPronIndex = idx
+                            speechEngine.speakPronunciation(card.word, pron, slow = false, owner = audioOwner)
+                        },
+                        onLongClick = {
+                            if (prons.size > 1) {
+                                speechEngine.speakHeteronymContrast(
+                                    word = card.word,
+                                    prons = prons,
+                                    owner = audioOwner,
+                                    onStepIndex = { step -> contrastPlayingIndex = step },
+                                )
+                            } else {
+                                speechEngine.speakPronunciation(card.word, pron, slow = true, owner = audioOwner)
+                            }
+                        },
+                    ),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -85,8 +114,8 @@ fun PhoneticPillsRow(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                            contentDescription = "朗读该读音",
-                            tint = if (isActive) Color.White else palette.learn,
+                            contentDescription = "朗读该读音（多音词长按对比听）",
+                            tint = if (isPlaying) Color.White else palette.learn,
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(5.dp))
@@ -95,14 +124,14 @@ fun PhoneticPillsRow(
                                 text = pron.pos,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isActive) Color.White else palette.review,
+                                color = if (isPlaying) Color.White else palette.review,
                             )
                             Spacer(Modifier.width(4.dp))
                         }
                         Text(
                             text = ipa.ifBlank { card.word },
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (isActive) Color.White else palette.text,
+                            color = if (isPlaying) Color.White else palette.text,
                         )
                     }
                 }
@@ -110,12 +139,12 @@ fun PhoneticPillsRow(
         }
 
         if (showSlowButton) {
-            val firstPron = prons.firstOrNull()
+            val targetPron = prons.getOrNull(selectedPronIndex) ?: prons.firstOrNull()
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = palette.surfaceSubtle,
                 modifier = Modifier.clickable {
-                    speechEngine.speakPronunciation(card.word, firstPron, slow = true)
+                    speechEngine.speakPronunciation(card.word, targetPron, slow = true, owner = audioOwner)
                 },
             ) {
                 Row(
@@ -124,7 +153,7 @@ fun PhoneticPillsRow(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SlowMotionVideo,
-                        contentDescription = "慢速朗读",
+                        contentDescription = "慢速朗读当前选中读音",
                         tint = palette.muted,
                         modifier = Modifier.size(14.dp),
                     )

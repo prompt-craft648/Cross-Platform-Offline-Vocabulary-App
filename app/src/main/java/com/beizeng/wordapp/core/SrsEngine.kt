@@ -52,6 +52,7 @@ data class LearnAdvanceResult(
 data class ReviewApplyResult(
     val updatedCard: WordCard,
     val shouldRequeueInSession: Boolean,
+    val mutatesSchedule: Boolean = true,
 )
 
 data class ForecastDay(
@@ -77,7 +78,7 @@ data class ReviewAccuracy(
     val ratePct: Int?,
 )
 
-enum class DiffCharState { OK, ERR, MISS }
+enum class DiffCharState { OK, ERR, MISS, EXTRA }
 
 data class SpellingDiffCell(
     val char: Char,
@@ -206,7 +207,35 @@ object SrsEngine {
         todayKey: String,
         multiplier: Double = 1.5,
         masteryThresholdDays: Int = 18,
+    ): ReviewApplyResult = applyReviewAttempt(
+        card = card,
+        rating = rating,
+        attemptType = ReviewAttemptType.DUE,
+        todayKey = todayKey,
+        multiplier = multiplier,
+        masteryThresholdDays = masteryThresholdDays,
+    )
+
+    /**
+     * Strictly separates formal scheduled first-attempt review (DUE) from
+     * same-session RETRY and voluntary DRILL so retries never double-multiply
+     * long-term intervals (e.g. 18d fuzzy -> 27d on immediate retry is prevented!).
+     */
+    fun applyReviewAttempt(
+        card: WordCard,
+        rating: ReviewRating,
+        attemptType: ReviewAttemptType,
+        todayKey: String,
+        multiplier: Double = 1.5,
+        masteryThresholdDays: Int = 18,
     ): ReviewApplyResult {
+        if (attemptType != ReviewAttemptType.DUE) {
+            return ReviewApplyResult(
+                updatedCard = card,
+                shouldRequeueInSession = rating != ReviewRating.KNOWN,
+                mutatesSchedule = false,
+            )
+        }
         val now = System.currentTimeMillis()
         return when (rating) {
             ReviewRating.FORGOT -> ReviewApplyResult(
@@ -219,6 +248,7 @@ object SrsEngine {
                     lastReviewedAt = now,
                 ),
                 shouldRequeueInSession = true,
+                mutatesSchedule = true,
             )
             ReviewRating.FUZZY -> {
                 val keepInterval = max(1, card.intervalDays)
@@ -230,6 +260,7 @@ object SrsEngine {
                         lastReviewedAt = now,
                     ),
                     shouldRequeueInSession = true,
+                    mutatesSchedule = true,
                 )
             }
             ReviewRating.KNOWN -> {
@@ -243,6 +274,7 @@ object SrsEngine {
                         lastReviewedAt = now,
                     ),
                     shouldRequeueInSession = false,
+                    mutatesSchedule = true,
                 )
             }
         }
@@ -253,7 +285,19 @@ object SrsEngine {
         return card.wordStatus != WordStatus.NEW && nextDate <= todayKey
     }
 
+    /**
+     * Hard words eligible for hard-word practice/review MUST have already been learned
+     * (strictly excludes NEW words so Learn & Review stay cleanly separated — P0-05).
+     */
     fun isHardWord(card: WordCard): Boolean {
+        if (card.wordStatus == WordStatus.NEW) return false
+        return card.starred || (card.lapses >= 2 && card.wordStatus != WordStatus.MASTERED)
+    }
+
+    /**
+     * General starred/hard filter for book browser (may include starred NEW words as bookmarks).
+     */
+    fun isBookmarkedOrHard(card: WordCard): Boolean {
         return card.starred || (card.lapses >= 2 && card.wordStatus != WordStatus.MASTERED)
     }
 
@@ -285,7 +329,14 @@ object SrsEngine {
         val samePos = mutableListOf<WordCard>()
         val otherPos = mutableListOf<WordCard>()
 
-        for (w in pool) {
+        // Bounded random sampling avoids O(N) full-library shuffle on 10,000+ word decks (P1-10)
+        val needed = max(0, count - 1)
+        val poolSize = pool.size
+        val sampleLimit = min(poolSize, 96)
+        val startOffset = if (poolSize > sampleLimit) kotlin.random.Random.nextInt(poolSize) else 0
+
+        for (step in 0 until sampleLimit) {
+            val w = pool[(startOffset + step) % poolSize]
             if (w.id == target.id) continue
             val wk = w.word.lowercase()
             val mk = w.meaning.trim().lowercase()
@@ -293,20 +344,25 @@ object SrsEngine {
             seenWords += wk
             seenMeanings += mk
             val pos = posRegex.find(w.meaning.trim())?.value?.lowercase().orEmpty()
-            if (targetPos.isNotEmpty() && pos == targetPos) samePos += w else otherPos += w
+            if (targetPos.isNotEmpty() && pos == targetPos) {
+                samePos += w
+                if (samePos.size >= needed * 4) break
+            } else if (otherPos.size < needed * 4) {
+                otherPos += w
+            }
         }
 
-        val distractors = (samePos.shuffled() + otherPos.shuffled()).take(max(0, count - 1))
+        val distractors = (samePos.shuffled() + otherPos.shuffled()).take(needed)
         return (listOf(target) + distractors).shuffled()
     }
 
     /**
-     * LCS-aligned per-character spelling diff so a single missing or extra letter
-     * never turns the rest of the word red.
+     * Full edit-path LCS diff including EXTRA typed characters (so typing "cart" for "cat"
+     * explicitly flags the extra 'r' instead of showing all-green!). Bounded to 80 chars.
      */
     fun computeSpellingDiff(targetWord: String, typedWord: String): List<SpellingDiffCell> {
-        val target = targetWord.trim()
-        val typed = typedWord.trim()
+        val target = targetWord.trim().take(80)
+        val typed = typedWord.trim().take(80)
         val n = target.length
         val m = typed.length
         if (m == 0) {
@@ -326,29 +382,35 @@ object SrsEngine {
             }
         }
 
-        val matched = mutableSetOf<Int>()
+        val out = mutableListOf<SpellingDiffCell>()
         var i = 0
         var j = 0
         while (i < n && j < m) {
-            if (tLow[i] == yLow[j]) {
-                matched += i
-                i++
-                j++
-            } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-                i++
-            } else {
-                j++
+            when {
+                tLow[i] == yLow[j] -> {
+                    out += SpellingDiffCell(target[i], DiffCharState.OK)
+                    i++
+                    j++
+                }
+                dp[i + 1][j] >= dp[i][j + 1] -> {
+                    out += SpellingDiffCell(target[i], DiffCharState.ERR)
+                    i++
+                }
+                else -> {
+                    out += SpellingDiffCell(typed[j], DiffCharState.EXTRA)
+                    j++
+                }
             }
         }
-
-        return target.mapIndexed { idx, ch ->
-            val state = when {
-                idx in matched -> DiffCharState.OK
-                idx < m -> DiffCharState.ERR
-                else -> DiffCharState.MISS
-            }
-            SpellingDiffCell(ch, state)
+        while (i < n) {
+            out += SpellingDiffCell(target[i], DiffCharState.MISS)
+            i++
         }
+        while (j < m) {
+            out += SpellingDiffCell(typed[j], DiffCharState.EXTRA)
+            j++
+        }
+        return out
     }
 
     fun computeReviewForecast(words: List<WordCard>, todayKey: String, days: Int = 7): List<ForecastDay> {

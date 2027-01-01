@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.SrsEngine
 import com.beizeng.wordapp.core.WordbookParser
@@ -38,7 +39,9 @@ import com.beizeng.wordapp.ui.components.PhoneticPillsRow
 import com.beizeng.wordapp.ui.components.WordDetailsSection
 import com.beizeng.wordapp.ui.components.formatCardStatusLabel
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class WordFilter(val label: String) {
     ALL("全部"),
@@ -46,7 +49,7 @@ private enum class WordFilter(val label: String) {
     LEARNING("学习中"),
     REVIEW("复习中"),
     MASTERED("已掌握"),
-    HARD("难词"),
+    HARD("难词/收藏"),
 }
 
 private enum class WordSort(val label: String) {
@@ -71,10 +74,10 @@ fun BooksScreen(
     onOpenEditWord: (WordCard) -> Unit,
     onToggleStar: (WordCard) -> Unit,
     onDeleteWord: (String) -> Unit,
-    onBulkDelete: (List<String>) -> Unit,
-    onBulkMove: (List<String>, String) -> Unit,
-    onBulkReset: (List<String>) -> Unit,
-    onBulkStar: (List<String>, Boolean) -> Unit,
+    onBulkDelete: (bookId: String, ids: List<String>) -> Unit,
+    onBulkMove: (sourceBookId: String, ids: List<String>, targetBookId: String) -> Unit,
+    onBulkReset: (bookId: String, ids: List<String>) -> Unit,
+    onBulkStar: (bookId: String, ids: List<String>, starred: Boolean) -> Unit,
     onOpenImport: () -> Unit,
     onOpenWalkmanWithWords: (String, List<WordCard>) -> Unit,
     onExportBookJson: suspend (String) -> String,
@@ -91,33 +94,52 @@ fun BooksScreen(
     var sort by remember { mutableStateOf(WordSort.CREATED) }
     var expandedWordId by remember { mutableStateOf<String?>(null) }
 
-    var batchMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchMode by remember(state.activeBook?.id) { mutableStateOf(false) }
+    // Automatically clear batch selection whenever book, filter, or search changes (P0-07C)!
+    var selectedIds by remember(state.activeBook?.id, filter, searchQuery) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
 
     var showCreateBookDialog by remember { mutableStateOf(false) }
     var renamingBook by remember { mutableStateOf<WordBook?>(null) }
     var confirmDeleteBook by remember { mutableStateOf<WordBook?>(null) }
     var confirmResetBook by remember { mutableStateOf<WordBook?>(null) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+    var confirmBulkReset by remember { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
 
     var pendingExportText by remember { mutableStateOf<String?>(null) }
     val exportCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         val payload = pendingExportText
-        if (uri != null && payload != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            }.onSuccess { onShowToast("CSV 词表已导出") }.onFailure { onShowToast("导出失败：${it.message}") }
-        }
         pendingExportText = null
+        if (uri != null && payload != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                            ?: error("无法写入目标文件")
+                    }
+                }
+                res.onSuccess { onShowToast("CSV 词表已导出") }
+                    .onFailure { onShowToast("导出失败：${it.message}") }
+            }
+        }
     }
     val exportJsonLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val payload = pendingExportText
-        if (uri != null && payload != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            }.onSuccess { onShowToast("JSON 词书已导出") }.onFailure { onShowToast("导出失败：${it.message}") }
-        }
         pendingExportText = null
+        if (uri != null && payload != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                            ?: error("无法写入目标文件")
+                    }
+                }
+                res.onSuccess { onShowToast("JSON 词书已导出") }
+                    .onFailure { onShowToast("导出失败：${it.message}") }
+            }
+        }
     }
 
     val filteredWords = remember(state.activeBookWords, searchQuery, filter, sort) {
@@ -129,7 +151,7 @@ fun BooksScreen(
                 WordFilter.LEARNING -> card.wordStatus == WordStatus.LEARNING
                 WordFilter.REVIEW -> card.wordStatus == WordStatus.REVIEW
                 WordFilter.MASTERED -> card.wordStatus == WordStatus.MASTERED
-                WordFilter.HARD -> SrsEngine.isHardWord(card)
+                WordFilter.HARD -> SrsEngine.isBookmarkedOrHard(card)
             }
             val matchQuery = q.isEmpty() ||
                 card.word.lowercase().contains(q) ||
@@ -144,6 +166,9 @@ fun BooksScreen(
             WordSort.LAPSES -> base.sortedByDescending { it.lapses }
         }
     }
+
+    val activeBookId = state.activeBook?.id
+    val activeBookName = state.activeBook?.name.orEmpty()
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Ultra-compact Header: Book Switcher Sheet Trigger + Utility Icons
@@ -195,7 +220,7 @@ fun BooksScreen(
                 IconButton(
                     onClick = {
                         if (filteredWords.isEmpty()) onShowToast("当前列表为空")
-                        else onOpenWalkmanWithWords("${state.activeBook?.name.orEmpty()} (${filteredWords.size}词)", filteredWords)
+                        else onOpenWalkmanWithWords("$activeBookName (${filteredWords.size}词)", filteredWords)
                     },
                     modifier = Modifier.size(38.dp),
                 ) {
@@ -306,24 +331,33 @@ fun BooksScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("已选 ${selectedIds.size}/${filteredWords.size}", style = MaterialTheme.typography.labelMedium, color = palette.learn, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "已选 ${selectedIds.size}/${filteredWords.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.learn,
+                        fontWeight = FontWeight.Bold,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        TextButton(onClick = { selectedIds = filteredWords.map { it.id }.toSet() }) { Text("全选") }
-                        if (selectedIds.isNotEmpty()) {
+                        TextButton(onClick = {
+                            selectedIds = if (selectedIds.size == filteredWords.size) emptySet()
+                            else filteredWords.map { it.id }.toSet()
+                        }) { Text(if (selectedIds.size == filteredWords.size && filteredWords.isNotEmpty()) "全不选" else "全选") }
+
+                        if (selectedIds.isNotEmpty() && activeBookId != null) {
                             val ids = selectedIds.toList()
-                            TextButton(onClick = { onBulkStar(ids, true) }) { Text("难词") }
+                            TextButton(onClick = { onBulkStar(activeBookId, ids, true) }) { Text("难词") }
                             if (state.books.size > 1) {
                                 TextButton(onClick = { showMoveDialog = true }) { Text("移动") }
                             }
-                            TextButton(onClick = { onBulkReset(ids); selectedIds = emptySet() }) { Text("重置") }
-                            TextButton(onClick = { onBulkDelete(ids); selectedIds = emptySet() }) { Text("删除", color = palette.danger) }
+                            TextButton(onClick = { confirmBulkReset = true }) { Text("重置") }
+                            TextButton(onClick = { confirmBulkDelete = true }) { Text("删除", color = palette.danger) }
                         }
                     }
                 }
             }
         }
 
-        // Word List — starts immediately in top 25% of screen!
+        // Word List
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
@@ -396,7 +430,11 @@ fun BooksScreen(
 
                                 IconButton(
                                     onClick = {
-                                        speechEngine.speakPronunciation(card.word, card.effectivePronunciations().firstOrNull())
+                                        speechEngine.speakPronunciation(
+                                            word = card.word,
+                                            pron = card.effectivePronunciations().firstOrNull(),
+                                            owner = AudioOwner.PREVIEW,
+                                        )
                                     },
                                     modifier = Modifier.size(34.dp),
                                 ) {
@@ -414,7 +452,7 @@ fun BooksScreen(
                                     Text(formatCardStatusLabel(card), style = MaterialTheme.typography.labelSmall, color = palette.review)
                                     Row {
                                         TextButton(onClick = { onToggleStar(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                            Text(if (card.starred) "取消难词" else "标难词")
+                                            Text(if (card.starred) "取消收藏" else "标难词")
                                         }
                                         TextButton(onClick = { onOpenEditWord(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
                                             Text("编辑")
@@ -424,7 +462,13 @@ fun BooksScreen(
                                         }
                                     }
                                 }
-                                PhoneticPillsRow(card = card, speechEngine = speechEngine, speechLang = state.settings.speechLang, centered = false)
+                                PhoneticPillsRow(
+                                    card = card,
+                                    speechEngine = speechEngine,
+                                    speechLang = state.settings.speechLang,
+                                    centered = false,
+                                    audioOwner = AudioOwner.PREVIEW,
+                                )
                                 WordDetailsSection(
                                     card = card,
                                     settings = state.settings,
@@ -440,7 +484,7 @@ fun BooksScreen(
         }
     }
 
-    // Book Switcher + Built-in Packs ModalBottomSheet (keeps main list super clean!)
+    // Book Switcher + Built-in Packs ModalBottomSheet
     if (showBookShelfSheet) {
         ModalBottomSheet(
             onDismissRequest = { showBookShelfSheet = false },
@@ -517,8 +561,12 @@ fun BooksScreen(
                                             text = { Text("导出 CSV") },
                                             onClick = {
                                                 menuOpen = false
-                                                pendingExportText = WordbookParser.exportWordsToCsv(bWords, state.settings.speechLang)
-                                                exportCsvLauncher.launch("${book.name}.csv")
+                                                scope.launch {
+                                                    pendingExportText = withContext(Dispatchers.Default) {
+                                                        WordbookParser.exportWordsToCsv(bWords, state.settings.speechLang)
+                                                    }
+                                                    exportCsvLauncher.launch("${book.name}.csv")
+                                                }
                                             },
                                         )
                                         DropdownMenuItem(
@@ -535,11 +583,15 @@ fun BooksScreen(
                                             text = { Text("导出难词 CSV") },
                                             onClick = {
                                                 menuOpen = false
-                                                val hards = bWords.filter { SrsEngine.isHardWord(it) }
-                                                if (hards.isEmpty()) onShowToast("该词书暂无难词")
+                                                val hards = bWords.filter { SrsEngine.isBookmarkedOrHard(it) }
+                                                if (hards.isEmpty()) onShowToast("该词书暂无难词或收藏")
                                                 else {
-                                                    pendingExportText = WordbookParser.exportWordsToCsv(hards, state.settings.speechLang)
-                                                    exportCsvLauncher.launch("${book.name}-难词.csv")
+                                                    scope.launch {
+                                                        pendingExportText = withContext(Dispatchers.Default) {
+                                                            WordbookParser.exportWordsToCsv(hards, state.settings.speechLang)
+                                                        }
+                                                        exportCsvLauncher.launch("${book.name}-难词.csv")
+                                                    }
                                                 }
                                             },
                                         )
@@ -645,16 +697,56 @@ fun BooksScreen(
         )
     }
 
-    if (showMoveDialog) {
+    // Explicit secondary confirmation before bulk destructive ops (P0-07C)
+    if (confirmBulkDelete && activeBookId != null) {
+        val count = selectedIds.size
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text("批量删除 $count 个单词？") },
+            text = { Text("将从词书「$activeBookName」中永久删除已选的 $count 个单词及其学习记录，此操作不可撤销。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger),
+                    onClick = {
+                        onBulkDelete(activeBookId, selectedIds.toList())
+                        selectedIds = emptySet()
+                        confirmBulkDelete = false
+                    },
+                ) { Text("确认删除") }
+            },
+            dismissButton = { TextButton(onClick = { confirmBulkDelete = false }) { Text("取消") } },
+        )
+    }
+
+    if (confirmBulkReset && activeBookId != null) {
+        val count = selectedIds.size
+        AlertDialog(
+            onDismissRequest = { confirmBulkReset = false },
+            title = { Text("重置 $count 个单词进度？") },
+            text = { Text("词书「$activeBookName」中已选的 $count 个单词将恢复为未学状态，词条本身不会被删除。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onBulkReset(activeBookId, selectedIds.toList())
+                        selectedIds = emptySet()
+                        confirmBulkReset = false
+                    },
+                ) { Text("确认重置") }
+            },
+            dismissButton = { TextButton(onClick = { confirmBulkReset = false }) { Text("取消") } },
+        )
+    }
+
+    if (showMoveDialog && activeBookId != null) {
         AlertDialog(
             onDismissRequest = { showMoveDialog = false },
             title = { Text("移动已选 ${selectedIds.size} 个单词到...") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    state.books.filter { it.id != state.activeBook?.id }.forEach { target ->
+                    state.books.filter { it.id != activeBookId }.forEach { target ->
                         OutlinedButton(
                             onClick = {
-                                onBulkMove(selectedIds.toList(), target.id)
+                                onBulkMove(activeBookId, selectedIds.toList(), target.id)
                                 selectedIds = emptySet()
                                 showMoveDialog = false
                             },

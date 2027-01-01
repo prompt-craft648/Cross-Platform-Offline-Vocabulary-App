@@ -1,16 +1,13 @@
 package com.beizeng.wordapp.audio
 
+data class TokenizationResult(
+    val ids: LongArray,
+    val unsupportedCodePoints: Set<Int> = emptySet(),
+)
+
 /**
  * Normalizes textbook American/British IPA or open-dict-data IPA into the exact
  * eSpeak-NG `en-us` IPA phoneme string expected by Piper VITS (`en_US-lessac-medium.onnx`).
- *
- * Crucially:
- * 1. Converts ASCII `r` -> `ɹ` (U+0279 American approximant) and `g` -> `ɡ` (U+0261).
- * 2. Distinguishes stressed `ˈɝ` -> `ˈɜːɹ` vs unstressed `ɝ` -> `ɚ` (so words like
- *    `lecture` /ˈlɛktʃɝ/ stay natural `lˈɛktʃɚ` instead of stretched `ɜːɹ`).
- * 3. Preserves native dark-L `ɫ` (supported directly by Piper's phoneme_id_map).
- * 4. Relocates primary/secondary stress marks (`ˈ` / `ˌ`) immediately before the
- *    stressed syllable's nucleus vowel (`ˈrekərd` -> `ɹˈɛkɚd`, `rɪˈkɔːrd` -> `ɹɪkˈɔːɹd`).
  */
 object IpaToPiperMapper {
 
@@ -19,27 +16,42 @@ object IpaToPiperMapper {
         'ɑ', 'æ', 'ɐ', 'ɒ', 'ɔ', 'ə', 'ɚ', 'ɛ', 'ɜ', 'ɝ', 'ɪ', 'ʊ', 'ʌ', 'ᵻ'
     )
 
-    fun normalizeToPiperIpa(rawIpa: String): String {
+    // Safe typographic / transcription markers that can be ignored without flagging an error
+    private val ignorableCodePoints = setOf(
+        '.'.code, '·'.code, '‿'.code, 'ˈ'.code, 'ˌ'.code,
+        0x0361, 0x035C, 0x0329, 0x032F, 0x02D0
+    )
+
+    fun normalizeToPiperIpa(rawIpa: String, speechLang: String = "en-US"): String {
         if (rawIpa.isBlank()) return ""
 
-        // Strip slashes/brackets and tie-bars
+        // Strip slashes/brackets/tie-bars and normalize textbook ASCII stress/length marks
         var s = rawIpa.trim()
             .replace("/", "")
             .replace("[", "")
             .replace("]", "")
             .replace("\u0361", "")
             .replace("\u035C", "")
+            .replace("\u0329", "")
             .replace("'", "ˈ")
+            // Textbook IPA often uses ASCII ':' after a vowel as length mark (e.g. a: / i:)
+            .replace(Regex("([aeiouɑæɔəɛɜɪʊʌ]):"), "$1ː")
 
-        // Normalize ASCII g -> IPA ɡ and common textbook/UK equivalents
         s = s.replace('g', 'ɡ')
             .replace("ɜːr", "ɜːɹ")
             .replace("ɜr", "ɜːɹ")
             .replace("ər", "ɚ")
             .replace("əɹ", "ɚ")
-            .replace("əʊ", "oʊ")
-            .replace("ɒ", "ɑː")
             .replace("r", "ɹ")
+
+        // Only coerce UK diphthongs when rendering in US mode; in UK mode keep closer vowels
+        // while keeping every phoneme inside Piper's supported phoneme_id_map
+        s = if (speechLang == "en-GB") {
+            s.replace("ɒ", "ɔ")
+        } else {
+            s.replace("əʊ", "oʊ")
+                .replace("ɒ", "ɑː")
+        }
 
         // Replace textbook 'e' with 'ɛ' unless it starts the diphthong 'eɪ'
         val sb = StringBuilder(s.length)
@@ -54,7 +66,6 @@ object IpaToPiperMapper {
             i++
         }
 
-        // Collapse duplicate spaces and clean space before punctuation
         val collapsed = sb.toString()
             .replace(Regex("\\s+([.,!?;:])"), "$1")
             .replace(Regex("\\s{2,}"), " ")
@@ -71,11 +82,6 @@ object IpaToPiperMapper {
             .replace("ɝ", "ɚ")
     }
 
-    /**
-     * In eSpeak-NG IPA (used to train Piper VITS), stress markers (`ˈ` / `ˌ`) sit
-     * immediately BEFORE the stressed vowel rather than before the onset consonant cluster.
-     * Example: `ˈpɹɑːdʒɛkt` -> `pɹˈɑːdʒɛkt`, `ɹɪˈkɔːɹd` -> `ɹɪkˈɔːɹd`.
-     */
     internal fun relocateStressBeforeVowel(ipa: String): String {
         val out = StringBuilder(ipa.length)
         var i = 0
@@ -106,19 +112,16 @@ object IpaToPiperMapper {
         return out.toString()
     }
 
-    /**
-     * Convert a Piper-normalized IPA string into the interleaved LongArray tensor expected by Piper ONNX:
-     * [BOS, 0, id1, 0, id2, 0, ..., EOS]
-     */
-    fun toTokenIds(
+    fun tokenize(
         piperIpa: String,
         phonemeIdMap: Map<String, List<Int>>,
-    ): LongArray {
+    ): TokenizationResult {
         val padId = phonemeIdMap["_"]?.firstOrNull()?.toLong() ?: 0L
         val bosId = phonemeIdMap["^"]?.firstOrNull()?.toLong() ?: 1L
         val eosId = phonemeIdMap["$"]?.firstOrNull()?.toLong() ?: 2L
 
         val ids = ArrayList<Long>(piperIpa.length * 2 + 4)
+        val unsupported = LinkedHashSet<Int>()
         ids.add(bosId)
         ids.add(padId)
 
@@ -134,10 +137,17 @@ object IpaToPiperMapper {
                     ids.add(id.toLong())
                     ids.add(padId)
                 }
+            } else if (cp !in ignorableCodePoints && !Character.isWhitespace(cp)) {
+                unsupported.add(cp)
             }
         }
 
         ids.add(eosId)
-        return ids.toLongArray()
+        return TokenizationResult(ids.toLongArray(), unsupported)
     }
+
+    fun toTokenIds(
+        piperIpa: String,
+        phonemeIdMap: Map<String, List<Int>>,
+    ): LongArray = tokenize(piperIpa, phonemeIdMap).ids
 }

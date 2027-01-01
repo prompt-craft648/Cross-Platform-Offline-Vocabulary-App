@@ -46,8 +46,11 @@ fun WordEditDialog(
     onSave: (ParsedWordEntry, String) -> Unit,
 ) {
     val palette = WordAppTheme.palette
+    val initialPhoneticFormatted = remember(initialCard?.id, speechLang) {
+        initialCard?.formattedPhonetics(speechLang, "; ").orEmpty()
+    }
     var word by remember { mutableStateOf(initialCard?.word.orEmpty()) }
-    var phoneticText by remember { mutableStateOf(initialCard?.formattedPhonetics(speechLang, "; ").orEmpty()) }
+    var phoneticText by remember { mutableStateOf(initialPhoneticFormatted) }
     var meaning by remember { mutableStateOf(initialCard?.meaning.orEmpty()) }
     var englishMeaning by remember { mutableStateOf(initialCard?.englishMeaning.orEmpty()) }
     val firstEx = initialCard?.effectiveExamples()?.firstOrNull()
@@ -179,10 +182,30 @@ fun WordEditDialog(
                     Button(
                         enabled = word.isNotBlank() && meaning.isNotBlank(),
                         onClick = {
-                            val prons = if (phoneticText.isNotBlank()) {
-                                WordbookParser.parsePronunciationsString(phoneticText)
-                            } else {
-                                initialCard?.pronunciations ?: emptyList()
+                            // P0-07A: Preserve original dual US/UK pronunciations intact if phonetic text was not modified!
+                            val trimmedPhonetic = phoneticText.trim()
+                            val prons = when {
+                                initialCard != null && trimmedPhonetic == initialPhoneticFormatted.trim() ->
+                                    initialCard.pronunciations
+                                trimmedPhonetic.isNotBlank() -> {
+                                    val parsed = WordbookParser.parsePronunciationsString(trimmedPhonetic)
+                                    val prev = initialCard?.pronunciations.orEmpty()
+                                    parsed.mapIndexed { idx, p ->
+                                        val old = prev.getOrNull(idx)
+                                        if (speechLang == "en-GB") {
+                                            p.copy(
+                                                phoneticUS = old?.phoneticUS,
+                                                phoneticUK = p.phonetic,
+                                            )
+                                        } else {
+                                            p.copy(
+                                                phoneticUS = p.phonetic,
+                                                phoneticUK = old?.phoneticUK,
+                                            )
+                                        }
+                                    }
+                                }
+                                else -> initialCard?.pronunciations ?: emptyList()
                             }
                             val examples = buildList {
                                 if (exampleEn.isNotBlank()) add(ExampleSentence(exampleEn.trim(), exampleZh.trim()))
@@ -190,7 +213,7 @@ fun WordEditDialog(
                             }
                             val entry = ParsedWordEntry(
                                 word = word.trim(),
-                                phonetic = prons.firstOrNull()?.phonetic ?: phoneticText.trim(),
+                                phonetic = prons.firstOrNull()?.phonetic ?: trimmedPhonetic,
                                 meaning = meaning.trim(),
                                 example = exampleEn.trim(),
                                 pronunciations = prons,
@@ -200,6 +223,7 @@ fun WordEditDialog(
                                 collocations = if (collocationsText.isNotBlank()) WordbookParser.parseCollocationsString(collocationsText) else emptyList(),
                                 derivatives = initialCard?.derivatives ?: emptyList(),
                                 synonyms = initialCard?.synonyms ?: emptyList(),
+                                note = note.trim(),
                             )
                             onSave(entry, note.trim())
                         },
@@ -331,11 +355,20 @@ fun QuickSearchDialog(
                                         ) {
                                             Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "发音", tint = palette.learn, modifier = Modifier.size(18.dp))
                                         }
-                                        TextButton(
-                                            onClick = { onScheduleReview(card) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        ) {
-                                            Text("今日复习", style = MaterialTheme.typography.labelMedium)
+                                        if (card.wordStatus != WordStatus.NEW) {
+                                            TextButton(
+                                                onClick = { onScheduleReview(card) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            ) {
+                                                Text("今日复习", style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        } else {
+                                            Text(
+                                                text = "未学",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.muted,
+                                                modifier = Modifier.padding(horizontal = 8.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -620,6 +653,18 @@ fun WalkmanSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Text("先想后听（词后留白回忆再读例句）", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Switch(
+                            checked = state.recallPauseBeforeExample,
+                            onCheckedChange = { WalkmanController.updateOptions(recallPauseBeforeExample = it) },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text("语速", style = MaterialTheme.typography.labelLarge, color = palette.text)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(0.75f to "0.75x", 0.9f to "0.9x", 1.0f to "1.0x", 1.15f to "1.15x").forEach { (r, lbl) ->
@@ -677,9 +722,11 @@ fun WalkmanSheet(
 @Composable
 fun ImportDialog(
     books: List<WordBook>,
+    currentWordCount: Int,
     activeBookId: String?,
-    onImportWords: (targetBookId: String?, newBookName: String?, entries: List<ParsedWordEntry>, overwrite: Boolean) -> Unit,
-    onRestoreBackup: (rawJson: String) -> Unit,
+    onInspectBackup: suspend (String) -> Result<BackupInspection>,
+    onImportWords: (targetBookId: String?, newBookName: String?, entries: List<ParsedWordEntry>, overwrite: Boolean, onDone: (Boolean) -> Unit) -> Unit,
+    onRestoreBackup: (rawJson: String, onDone: (Boolean) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = WordAppTheme.palette
@@ -692,7 +739,10 @@ fun ImportDialog(
     var isParsing by remember { mutableStateOf(false) }
     var isImporting by remember { mutableStateOf(false) }
     var parsed by remember { mutableStateOf<com.beizeng.wordapp.core.ParseResult?>(null) }
+    var backupInspection by remember { mutableStateOf<BackupInspection?>(null) }
+    var backupError by remember { mutableStateOf<String?>(null) }
     var looksLikeFullBackup by remember { mutableStateOf(false) }
+    var confirmBackupReplace by remember { mutableStateOf(false) }
 
     var createNewBook by remember { mutableStateOf(true) }
     var selectedBookId by remember { mutableStateOf(activeBookId ?: books.firstOrNull()?.id) }
@@ -736,24 +786,34 @@ fun ImportDialog(
     LaunchedEffect(activeSourceText, fileName) {
         if (activeSourceText.isBlank()) {
             looksLikeFullBackup = false
+            backupInspection = null
+            backupError = null
             parsed = null
             isParsing = false
             return@LaunchedEffect
         }
         isParsing = true
-        val (isBackup, result) = withContext(Dispatchers.Default) {
-            val head = activeSourceText.take(2048).trimStart()
-            val backup = head.startsWith("{") &&
-                activeSourceText.contains("\"books\"") &&
-                activeSourceText.contains("\"dailyLogs\"")
-            if (backup) {
-                true to null
-            } else {
-                false to WordbookParser.parseContent(activeSourceText, fileName)
+        backupInspection = null
+        backupError = null
+        val head = activeSourceText.take(2048).trimStart()
+        val isJsonObj = head.startsWith("{")
+        val backupCandidate = isJsonObj && (
+            activeSourceText.contains("\"books\"") ||
+                activeSourceText.contains("\"dailyLogs\"") ||
+                activeSourceText.trim() == "{}"
+            )
+        if (backupCandidate) {
+            looksLikeFullBackup = true
+            parsed = null
+            val inspectRes = onInspectBackup(activeSourceText)
+            inspectRes.onSuccess { backupInspection = it }
+                .onFailure { backupError = it.message ?: "备份校验失败" }
+        } else {
+            looksLikeFullBackup = false
+            parsed = withContext(Dispatchers.Default) {
+                WordbookParser.parseContent(activeSourceText, fileName)
             }
         }
-        looksLikeFullBackup = isBackup
-        parsed = result
         isParsing = false
     }
 
@@ -842,15 +902,38 @@ fun ImportDialog(
                             Text("正在后台解析词表...", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
                         }
                     } else if (looksLikeFullBackup) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = palette.reviewSoft,
-                            border = BorderStroke(1.dp, palette.review.copy(alpha = 0.35f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("检测到倍增词典完整备份（兼容 Web 端备份！）", style = MaterialTheme.typography.titleSmall, color = palette.review)
-                                Text("点击下方按钮即可一键还原所有词书、学习进度与打卡记录。", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        val insp = backupInspection
+                        val err = backupError
+                        if (err != null) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.dangerSoft,
+                                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("备份文件校验未通过（已拦截防清库）", style = MaterialTheme.typography.titleSmall, color = palette.danger)
+                                    Text(err, style = MaterialTheme.typography.bodySmall, color = palette.text)
+                                }
+                            }
+                        } else if (insp != null) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.reviewSoft,
+                                border = BorderStroke(1.dp, palette.review.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("倍增词典完整备份校验通过 (v${insp.version})", style = MaterialTheme.typography.titleSmall, color = palette.review)
+                                    Text(
+                                        text = "将覆盖本机现有 ${books.size} 本词书 / $currentWordCount 词 → 恢复为 ${insp.bookCount} 本词书 / ${insp.wordCount} 词 / ${insp.logCount} 天日志。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.text,
+                                    )
+                                    insp.warnings.forEach { w ->
+                                        Text("注意：$w", style = MaterialTheme.typography.labelSmall, color = palette.warn)
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -942,14 +1025,11 @@ fun ImportDialog(
 
                     if (looksLikeFullBackup) {
                         Button(
-                            enabled = !isParsing && !isImporting,
-                            onClick = {
-                                isImporting = true
-                                onRestoreBackup(activeSourceText)
-                            },
+                            enabled = !isParsing && !isImporting && backupInspection != null && backupError == null,
+                            onClick = { confirmBackupReplace = true },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1.5f),
-                        ) { Text(if (isImporting) "正在恢复..." else "一键恢复完整备份") }
+                        ) { Text(if (isImporting) "正在恢复..." else "确认覆盖恢复备份") }
                     } else {
                         Button(
                             enabled = !isParsing && !isImporting && (parsed?.entries?.isNotEmpty() == true),
@@ -961,7 +1041,10 @@ fun ImportDialog(
                                     if (createNewBook) newBookName else null,
                                     list,
                                     overwriteDuplicates,
-                                )
+                                ) { success ->
+                                    isImporting = false
+                                    if (success) onDismiss()
+                                }
                             },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1.5f),
@@ -970,5 +1053,32 @@ fun ImportDialog(
                 }
             }
         }
+    }
+
+    if (confirmBackupReplace && backupInspection != null) {
+        val insp = backupInspection!!
+        AlertDialog(
+            onDismissRequest = { confirmBackupReplace = false },
+            title = { Text("确认覆盖恢复本地数据？") },
+            text = {
+                Text("当前本机 ${books.size} 本词书（$currentWordCount 词）将被替换为备份中的 ${insp.bookCount} 本词书（${insp.wordCount} 词、${insp.logCount} 天日志）。此操作不可撤销。")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger),
+                    onClick = {
+                        confirmBackupReplace = false
+                        isImporting = true
+                        onRestoreBackup(activeSourceText) { success ->
+                            isImporting = false
+                            if (success) onDismiss()
+                        }
+                    },
+                ) { Text("确认覆盖恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBackupReplace = false }) { Text("取消") }
+            },
+        )
     }
 }

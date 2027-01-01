@@ -23,6 +23,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.beizeng.wordapp.audio.WalkmanController
@@ -96,6 +98,11 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     var addingNewWord by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // Refresh todayKey & Bluetooth status whenever app resumes (e.g., across midnight)
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        vm.refreshToday()
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -239,8 +246,8 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         onToggleStar = vm::toggleStar,
                         onSaveNote = vm::updateNote,
                         onEditCard = { editingCard = it },
-                        onCommitReviewRating = vm::commitReviewRating,
-                        onUndoReviewRating = vm::undoReviewRating,
+                        onCommitReviewAttempt = vm::commitReviewAttempt,
+                        onUndoReviewAttempt = vm::undoReviewAttempt,
                         onGoDashboard = { currentTab = AppTab.DASHBOARD },
                         onGoLearn = { currentTab = AppTab.LEARN },
                         onShowToast = vm::showToast,
@@ -276,8 +283,11 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         state = state,
                         speechEngine = vm.speechEngine,
                         onUpdateSettings = vm::updateSettings,
-                        onExportBackupJson = vm::exportBackupJson,
-                        onRestoreBackupJson = { raw -> vm.restoreBackupJson(raw) },
+                        onBuildBackupJson = vm::buildBackupJson,
+                        onMarkBackupCompleted = vm::markBackupCompleted,
+                        onInspectBackupJson = vm::inspectBackupJson,
+                        onRestoreBackupJson = vm::restoreBackupJson,
+                        onRetryNeuralSpeech = vm::retryNeuralSpeech,
                         onShowToast = vm::showToast,
                     )
                 }
@@ -312,14 +322,20 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     if (showImport) {
         ImportDialog(
             books = state.books,
+            currentWordCount = state.words.size,
             activeBookId = state.activeBook?.id,
-            onImportWords = { targetBookId, newBookName, entries, overwrite ->
-                vm.importWords(targetBookId, newBookName, entries, overwrite) {
-                    showImport = false
+            onInspectBackup = vm::inspectBackupJson,
+            onImportWords = { targetBookId, newBookName, entries, overwrite, onDone ->
+                vm.importWords(targetBookId, newBookName, entries, overwrite) { ok ->
+                    onDone(ok)
+                    if (ok) showImport = false
                 }
             },
-            onRestoreBackup = { raw ->
-                vm.restoreBackupJson(raw) { showImport = false }
+            onRestoreBackup = { raw, onDone ->
+                vm.restoreBackupJson(raw) { ok ->
+                    onDone(ok)
+                    if (ok) showImport = false
+                }
             },
             onDismiss = { showImport = false },
         )
@@ -331,9 +347,9 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
             initialCard = null,
             speechLang = state.settings.speechLang,
             onDismiss = { addingNewWord = false },
-            onSave = { entry, note ->
+            onSave = { entry, _ ->
+                // entry.note is persisted directly by repository.addWord (P0-07B)
                 vm.addWord(activeBook.id, entry)
-                if (note.isNotBlank()) vm.showToast("已添加单词（如需添加笔记请在卡片中保存）")
                 addingNewWord = false
             },
         )
@@ -359,8 +375,8 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                     synonyms = entry.synonyms,
                     note = note,
                 )
-                vm.saveWord(updated)
-                vm.showToast("单词已更新")
+                // Preserves latest DB SRS fields atomically (P0-06)
+                vm.saveEditedWord(updated)
                 editingCard = null
             },
         )

@@ -27,13 +27,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.DiffCharState
@@ -106,11 +107,14 @@ fun StudyModeDropdownChip(
     }
 }
 
+enum class DeckPhase { IDLE, DRAGGING, SETTLING }
+
 /**
- * Full-height fixed-size flashcard deck for pure non-destructive card browsing:
- * - Drag LEFT  -> previews & advances to NEXT card (`nextCardContent`) without grading
- * - Drag RIGHT -> previews & returns to PREVIOUS card (`prevCardContent`) without grading
- * - 1:1 zero-flicker handoff when promoted from swipe (`promotedFromSwipe = true`)
+ * Full-height fixed-size flashcard deck for pure non-destructive card browsing (P1-02):
+ * - Uses container width & dp-converted velocity/distance thresholds (consistent on all densities & foldables!)
+ * - Synchronous drag float state during pointer moves (zero per-pixel coroutine allocation!)
+ * - Reports `DeckPhase` so bottom rating buttons never fire mid-flyout
+ * - Drag LEFT -> previews & advances to NEXT card; Drag RIGHT -> previews & returns to PREVIOUS card
  */
 @Composable
 fun SwipeableStudyCard(
@@ -121,6 +125,7 @@ fun SwipeableStudyCard(
     accentColor: Color = WordAppTheme.palette.learn,
     leftLabel: String = "下一词",
     rightLabel: String = "上一词",
+    onPhaseChange: (DeckPhase) -> Unit = {},
     onSwipeLeft: () -> Unit,
     onSwipeRight: () -> Unit,
     modifier: Modifier = Modifier,
@@ -132,19 +137,30 @@ fun SwipeableStudyCard(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
-    val commitThresholdPx = (screenWidthPx * 0.24f).coerceIn(155f, 300f)
-    val flyOutX = screenWidthPx * 1.25f
 
-    val offsetX = remember(cardKey) { Animatable(0f) }
+    var containerWidthPx by remember { mutableFloatStateOf(with(density) { 360.dp.toPx() }) }
+    val minThreshPx = with(density) { 64.dp.toPx() }
+    val maxThreshPx = with(density) { 128.dp.toPx() }
+    val flickVelThresholdPxPerSec = with(density) { 360.dp.toPx() }
+    val minFlickDispPx = with(density) { 18.dp.toPx() }
+
+    val commitThresholdPx = (containerWidthPx * 0.24f).coerceIn(minThreshPx, maxThreshPx)
+    val flyOutX = containerWidthPx * 1.25f
+
+    // Synchronous drag offset during touch (no coroutine per pointer event!), handed to Animatable on release
+    var isDragging by remember(cardKey) { mutableStateOf(false) }
+    var rawDragX by remember(cardKey) { mutableFloatStateOf(0f) }
+    val settleOffsetX = remember(cardKey) { Animatable(0f) }
+    val currentOffsetX = if (isDragging) rawDragX else settleOffsetX.value
+
     val cardAlpha = remember(cardKey) { Animatable(if (promotedFromSwipe) 1f else 0.78f) }
     val cardScale = remember(cardKey) { Animatable(if (promotedFromSwipe) 1f else 0.96f) }
     val cardEnterY = remember(cardKey) { Animatable(if (promotedFromSwipe) 0f else with(density) { 10.dp.toPx() }) }
     var isDismissing by remember(cardKey) { mutableStateOf(false) }
     var crossedThreshold by remember(cardKey) { mutableStateOf(false) }
 
-    // Smooth entrance only when switching via rating button; swipe handoff is already 1:1 at 1.0f!
     LaunchedEffect(cardKey) {
+        onPhaseChange(DeckPhase.IDLE)
         if (!promotedFromSwipe) {
             launch {
                 cardAlpha.animateTo(1f, tween(durationMillis = 150, easing = FastOutSlowInEasing))
@@ -158,19 +174,24 @@ fun SwipeableStudyCard(
         }
     }
 
-    val dragProgress = (abs(offsetX.value) / commitThresholdPx).coerceIn(0f, 1f)
-    val isRightDrag = offsetX.value > 0f
+    val dragProgress = (abs(currentOffsetX) / commitThresholdPx).coerceIn(0f, 1f)
+    val isRightDrag = currentOffsetX > 0f
     val borderColor by animateColorAsState(
         targetValue = when {
-            !swipeEnabled || abs(offsetX.value) < 18f -> palette.border.copy(alpha = 0.5f)
+            !swipeEnabled || abs(currentOffsetX) < 18f -> palette.border.copy(alpha = 0.5f)
             else -> accentColor.copy(alpha = 0.3f + 0.65f * dragProgress)
         },
         animationSpec = tween(90),
         label = "swipe_border",
     )
 
-    Box(modifier = modifier.fillMaxSize()) {
-        // Pre-rendered REAL upcoming card underneath — switches dynamically between next (left drag) & prev (right drag)!
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { sz ->
+                if (sz.width > 0) containerWidthPx = sz.width.toFloat()
+            }
+    ) {
         if (hasNextCard) {
             val underScale = 0.955f + 0.045f * dragProgress
             val underShiftY = with(density) { (10.dp * (1f - dragProgress)).toPx() }
@@ -207,48 +228,60 @@ fun SwipeableStudyCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(cardKey, swipeEnabled) {
+                .pointerInput(cardKey, swipeEnabled, containerWidthPx) {
                     if (!swipeEnabled) return@pointerInput
                     val velocityTracker = VelocityTracker()
                     detectHorizontalDragGestures(
                         onDragStart = {
+                            if (isDismissing) return@detectHorizontalDragGestures
                             velocityTracker.resetTracking()
                             crossedThreshold = false
+                            rawDragX = settleOffsetX.value
+                            isDragging = true
+                            onPhaseChange(DeckPhase.DRAGGING)
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             if (isDismissing) return@detectHorizontalDragGestures
                             change.consume()
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            val nextX = (offsetX.value + dragAmount).coerceIn(-flyOutX, flyOutX)
+                            val nextX = (rawDragX + dragAmount).coerceIn(-flyOutX, flyOutX)
                             val nowCrossed = abs(nextX) >= commitThresholdPx
                             if (nowCrossed && !crossedThreshold) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                             crossedThreshold = nowCrossed
-                            scope.launch { offsetX.snapTo(nextX) }
+                            rawDragX = nextX
                         },
                         onDragCancel = {
                             if (isDismissing) return@detectHorizontalDragGestures
+                            val startX = rawDragX
+                            isDragging = false
+                            onPhaseChange(DeckPhase.SETTLING)
                             scope.launch {
-                                offsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
+                                settleOffsetX.snapTo(startX)
+                                settleOffsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
+                                onPhaseChange(DeckPhase.IDLE)
                             }
                         },
                         onDragEnd = {
                             if (isDismissing) return@detectHorizontalDragGestures
                             val vx = velocityTracker.calculateVelocity().x
-                            val curX = offsetX.value
-                            val commitRight = curX > commitThresholdPx || (vx > 820f && curX > 40f)
-                            val commitLeft = curX < -commitThresholdPx || (vx < -820f && curX < -40f)
+                            val startX = rawDragX
+                            isDragging = false
+                            val commitRight = startX > commitThresholdPx || (vx > flickVelThresholdPxPerSec && startX > minFlickDispPx)
+                            val commitLeft = startX < -commitThresholdPx || (vx < -flickVelThresholdPxPerSec && startX < -minFlickDispPx)
 
                             when {
                                 commitRight -> {
                                     isDismissing = true
+                                    onPhaseChange(DeckPhase.SETTLING)
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     scope.launch {
+                                        settleOffsetX.snapTo(startX)
                                         launch {
                                             cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
                                         }
-                                        offsetX.animateTo(
+                                        settleOffsetX.animateTo(
                                             flyOutX,
                                             animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
                                         )
@@ -257,12 +290,14 @@ fun SwipeableStudyCard(
                                 }
                                 commitLeft -> {
                                     isDismissing = true
+                                    onPhaseChange(DeckPhase.SETTLING)
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     scope.launch {
+                                        settleOffsetX.snapTo(startX)
                                         launch {
                                             cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
                                         }
-                                        offsetX.animateTo(
+                                        settleOffsetX.animateTo(
                                             -flyOutX,
                                             animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
                                         )
@@ -270,8 +305,11 @@ fun SwipeableStudyCard(
                                     }
                                 }
                                 else -> {
+                                    onPhaseChange(DeckPhase.SETTLING)
                                     scope.launch {
-                                        offsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
+                                        settleOffsetX.snapTo(startX)
+                                        settleOffsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
+                                        onPhaseChange(DeckPhase.IDLE)
                                     }
                                 }
                             }
@@ -279,9 +317,9 @@ fun SwipeableStudyCard(
                     )
                 }
                 .graphicsLayer {
-                    translationX = offsetX.value
+                    translationX = currentOffsetX
                     translationY = cardEnterY.value
-                    rotationZ = (offsetX.value / screenWidthPx) * 13f
+                    rotationZ = (currentOffsetX / containerWidthPx.coerceAtLeast(1f)) * 13f
                     scaleX = cardScale.value
                     scaleY = cardScale.value
                     alpha = cardAlpha.value
@@ -290,7 +328,7 @@ fun SwipeableStudyCard(
             Surface(
                 shape = RoundedCornerShape(26.dp),
                 color = palette.surface,
-                border = BorderStroke(if (abs(offsetX.value) > 18f) 1.5.dp else 0.75.dp, borderColor),
+                border = BorderStroke(if (abs(currentOffsetX) > 18f) 1.5.dp else 0.75.dp, borderColor),
                 shadowElevation = if (palette.isDark) 0.dp else 2.dp,
                 modifier = Modifier.fillMaxSize(),
             ) {
@@ -300,7 +338,7 @@ fun SwipeableStudyCard(
                 )
             }
 
-            if (swipeEnabled && abs(offsetX.value) > 22f) {
+            if (swipeEnabled && abs(currentOffsetX) > 22f) {
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = accentColor.copy(alpha = 0.94f),
@@ -642,16 +680,18 @@ fun SpellingResultBanner(
                         DiffCharState.OK -> palette.ok
                         DiffCharState.ERR -> palette.danger
                         DiffCharState.MISS -> palette.warn
+                        DiffCharState.EXTRA -> palette.danger
                     }
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = fg.copy(alpha = 0.12f),
+                        color = fg.copy(alpha = if (cell.state == DiffCharState.EXTRA) 0.22f else 0.12f),
                     ) {
                         Text(
-                            text = cell.char.toString(),
+                            text = if (cell.state == DiffCharState.EXTRA) "+${cell.char}" else cell.char.toString(),
                             style = MaterialTheme.typography.titleMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
+                            textDecoration = if (cell.state == DiffCharState.EXTRA) TextDecoration.LineThrough else TextDecoration.None,
                             color = fg,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )

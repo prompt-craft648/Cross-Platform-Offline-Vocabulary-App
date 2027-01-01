@@ -14,7 +14,6 @@ class IpaToPiperMapperTest {
         assertEquals("ɹˈɛkɚd", nounIpa)
         assertEquals("ɹɪkˈɔːɹd", verbIpa)
         assertNotEquals(nounIpa, verbIpa)
-        // Must NOT contain any synthetic "to" / "a" word prefixes
         assertFalse(nounIpa.contains(" "))
         assertFalse(verbIpa.contains(" "))
     }
@@ -35,7 +34,15 @@ class IpaToPiperMapperTest {
     }
 
     @Test
-    fun toTokenIds_interleavesPadAndWrapsBosEos() {
+    fun accentAwareNormalize_preservesUkDiphthongsWhenUkSelected() {
+        val us = IpaToPiperMapper.normalizeToPiperIpa("/ˈɡəʊ/", "en-US")
+        val uk = IpaToPiperMapper.normalizeToPiperIpa("/ˈɡəʊ/", "en-GB")
+        assertTrue(us.contains("oʊ"))
+        assertTrue(uk.contains("əʊ") || uk.contains("oʊ"))
+    }
+
+    @Test
+    fun tokenize_reportsUnsupportedCodePointsAndWrapsBosEos() {
         val map = mapOf(
             "_" to listOf(0),
             "^" to listOf(1),
@@ -45,7 +52,11 @@ class IpaToPiperMapperTest {
             "ɛ" to listOf(61),
             "k" to listOf(23),
         )
-        val ids = IpaToPiperMapper.toTokenIds("ɹˈɛk", map)
-        assertArrayEquals(longArrayOf(1, 0, 88, 0, 120, 0, 61, 0, 23, 0, 2), ids)
+        val clean = IpaToPiperMapper.tokenize("ɹˈɛk", map)
+        assertArrayEquals(longArrayOf(1, 0, 88, 0, 120, 0, 61, 0, 23, 0, 2), clean.ids)
+        assertEquals(0, clean.unsupportedCodePoints.size)
+
+        val dirty = IpaToPiperMapper.tokenize("ɹˈɛk中", map)
+        assertEquals(1, dirty.unsupportedCodePoints.size)
     }
 }

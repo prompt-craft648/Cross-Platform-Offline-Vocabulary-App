@@ -21,6 +21,20 @@ enum class WordStatus(val wire: String) {
 
 enum class ReviewRating { FORGOT, FUZZY, KNOWN }
 
+enum class ReviewAttemptType {
+    /** First formal scheduled review today — updates long-term interval & stats. */
+    DUE,
+    /** Same-session retry after FORGOT/FUZZY — never re-multiplies long-term interval. */
+    RETRY,
+    /** Voluntary hard-word or post-session drill — never alters formal SRS schedule. */
+    DRILL,
+}
+
+data class ReviewSessionItem(
+    val wordId: String,
+    val attemptType: ReviewAttemptType = ReviewAttemptType.DUE,
+)
+
 enum class LearnOutcome { REMEMBER, AGAIN, KNOWN_ALREADY }
 
 enum class StudyMode(val id: String, val label: String) {
@@ -234,6 +248,15 @@ data class BackupPayload(
     val dailyLogs: List<DailyLog> = emptyList(),
 )
 
+data class BackupInspection(
+    val version: Int,
+    val bookCount: Int,
+    val wordCount: Int,
+    val logCount: Int,
+    val exportedAt: Long = 0L,
+    val warnings: List<String> = emptyList(),
+)
+
 data class ParsedWordEntry(
     val word: String,
     val phonetic: String = "",
@@ -246,4 +269,5 @@ data class ParsedWordEntry(
     val collocations: List<CollocationEntry> = emptyList(),
     val derivatives: List<RelatedWordEntry> = emptyList(),
     val synonyms: List<RelatedWordEntry> = emptyList(),
+    val note: String = "",
 )

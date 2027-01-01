@@ -12,3 +12,7 @@ app/src/main/assets/tts/*.onnx
 app/src/main/assets/tts/*.onnx.json
 app/src/main/assets/tts/*.tsv.gz
 wordbooks/
+keystore.properties
+*.jks
+*.keystore
+dist/

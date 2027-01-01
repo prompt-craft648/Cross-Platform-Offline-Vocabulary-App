@@ -5,12 +5,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -20,11 +18,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.SrsEngine
 import com.beizeng.wordapp.model.*
@@ -34,9 +32,12 @@ import com.beizeng.wordapp.ui.theme.WordAppTheme
 import kotlin.math.max
 
 private data class LearnUndoSnapshot(
+    val snapshotId: Int,
     val previousQueue: List<LearnSessionItem>,
+    val previousMissedWordIds: Set<String>,
     val previousCard: WordCard?,
     val graduated: Boolean,
+    val originalDateKey: String,
     val studySecondsDelta: Int,
 )
 
@@ -48,8 +49,15 @@ fun LearnScreen(
     onToggleStar: (WordCard) -> Unit,
     onSaveNote: (WordCard, String) -> Unit,
     onEditCard: (WordCard) -> Unit,
-    onCommitLearnGraduation: (WordCard, Int) -> Unit,
-    onUndoLearnGraduation: (WordCard, Int) -> Unit,
+    onCommitLearnGraduation: (
+        wordId: String,
+        action: String,
+        dateKey: String,
+        masteryThresholdDays: Int,
+        studySecondsDelta: Int,
+        onCommitted: (WordCard?) -> Unit,
+    ) -> Unit,
+    onUndoLearnGraduation: (previousCard: WordCard, originalDateKey: String, studySecondsDelta: Int) -> Unit,
     onGoDashboard: () -> Unit,
     onGoReview: () -> Unit,
     onGoBooks: () -> Unit,
@@ -69,10 +77,13 @@ fun LearnScreen(
     var initialSessionCount by remember { mutableIntStateOf(0) }
     var completedCount by remember { mutableIntStateOf(0) }
     var cardStepCounter by remember { mutableIntStateOf(0) }
+    var lastGradedStep by remember { mutableIntStateOf(-1) }
+    var snapshotSeq by remember { mutableIntStateOf(0) }
     var missedWordIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sessionStartedAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var cardShownAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
+    var deckPhase by remember { mutableStateOf(DeckPhase.IDLE) }
     var revealed by remember { mutableStateOf(false) }
     var promotedFromSwipe by remember { mutableStateOf(false) }
     var pickedQuizWord by remember { mutableStateOf<WordCard?>(null) }
@@ -82,12 +93,12 @@ fun LearnScreen(
     var detailJumpCard by remember { mutableStateOf<WordCard?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { speechEngine.stopAll() }
+        onDispose { speechEngine.stopForegroundIfActive() }
     }
 
     LaunchedEffect(state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
         if (!state.ready) return@LaunchedEffect
-        speechEngine.stopAll()
+        speechEngine.stopForegroundIfActive()
         val targetCards = if (drillWordIds != null) {
             drillWordIds!!.mapNotNull { wordMap[it] }
         } else {
@@ -102,6 +113,8 @@ fun LearnScreen(
         initialSessionCount = targetCards.size
         completedCount = 0
         cardStepCounter = 0
+        lastGradedStep = -1
+        deckPhase = DeckPhase.IDLE
         missedWordIds = emptySet()
         undoStack = emptyList()
         sessionStartedAt = System.currentTimeMillis()
@@ -130,7 +143,11 @@ fun LearnScreen(
         pickedQuizWord = null
         typedSpelling = ""
         if (currentCard != null && (settings.autoSpeak || studyMode == StudyMode.LISTEN)) {
-            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+            speechEngine.speakPronunciation(
+                word = currentCard.word,
+                pron = currentCard.effectivePronunciations().firstOrNull(),
+                owner = AudioOwner.STUDY,
+            )
         }
     }
 
@@ -146,7 +163,7 @@ fun LearnScreen(
      */
     fun browseCard(forward: Boolean) {
         if (queue.size <= 1) return
-        speechEngine.stopAll()
+        speechEngine.stopAll(AudioOwner.STUDY)
         promotedFromSwipe = true
         revealed = false
         pickedQuizWord = null
@@ -160,11 +177,15 @@ fun LearnScreen(
     }
 
     fun handleLearnOutcome(outcome: LearnOutcome) {
+        // Guard against rapid double-tap or mid-swipe flyout races (P0-06, P1-02)
+        if (deckPhase != DeckPhase.IDLE || lastGradedStep == cardStepCounter) return
         val card = currentCard ?: return
-        // Immediately stop any previous word/sentence playback so new card never bleeds or gets skipped
-        speechEngine.stopAll()
+        lastGradedStep = cardStepCounter
+
+        speechEngine.stopAll(AudioOwner.STUDY)
         promotedFromSwipe = false
 
+        val actionDateKey = state.todayKey
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
         val res = SrsEngine.advanceLearnQueue(
             queue = queue,
@@ -173,6 +194,7 @@ fun LearnScreen(
             multiplier = settings.intervalMultiplier,
         )
 
+        val prevMissed = missedWordIds
         if (outcome == LearnOutcome.AGAIN) {
             missedWordIds = missedWordIds + card.id
             speechEngine.playChime("again")
@@ -182,23 +204,34 @@ fun LearnScreen(
 
         val isDrill = drillWordIds != null
         val graduatedNow = res.graduated && !isDrill
+        val snapId = ++snapshotSeq
+
         if (graduatedNow && res.graduationAction != null) {
-            val updated = SrsEngine.applyLearnAction(
-                card = card,
-                action = res.graduationAction,
-                todayKey = state.todayKey,
-                masteryThresholdDays = settings.masteryThresholdDays,
-            )
-            onCommitLearnGraduation(updated, elapsedSec)
+            onCommitLearnGraduation(
+                card.id,
+                res.graduationAction,
+                actionDateKey,
+                settings.masteryThresholdDays,
+                elapsedSec,
+            ) { dbPrevCard ->
+                if (dbPrevCard != null) {
+                    undoStack = undoStack.map { snap ->
+                        if (snap.snapshotId == snapId) snap.copy(previousCard = dbPrevCard) else snap
+                    }
+                }
+            }
         }
         if (res.graduated) {
             completedCount++
         }
 
         undoStack = (undoStack + LearnUndoSnapshot(
+            snapshotId = snapId,
             previousQueue = queue,
+            previousMissedWordIds = prevMissed,
             previousCard = if (graduatedNow) card else null,
             graduated = graduatedNow,
+            originalDateKey = actionDateKey,
             studySecondsDelta = elapsedSec,
         )).takeLast(12)
 
@@ -214,14 +247,19 @@ fun LearnScreen(
     }
 
     fun handleUndo() {
+        if (deckPhase != DeckPhase.IDLE) return
         val last = undoStack.lastOrNull() ?: return
-        speechEngine.stopAll()
+        speechEngine.stopAll(AudioOwner.STUDY)
         promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
         if (last.graduated && last.previousCard != null) {
-            onUndoLearnGraduation(last.previousCard, last.studySecondsDelta)
+            onUndoLearnGraduation(last.previousCard, last.originalDateKey, last.studySecondsDelta)
+            completedCount = max(0, completedCount - 1)
+        } else if (last.previousQueue.size > queue.size) {
+            // Drill graduation undo
             completedCount = max(0, completedCount - 1)
         }
+        missedWordIds = last.previousMissedWordIds
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
@@ -377,6 +415,7 @@ fun LearnScreen(
                         accentColor = palette.learn,
                         leftLabel = "下一词",
                         rightLabel = "上一词",
+                        onPhaseChange = { deckPhase = it },
                         onSwipeLeft = { browseCard(forward = true) },
                         onSwipeRight = { browseCard(forward = false) },
                         nextCardContent = nextCard?.let { nc ->
@@ -417,7 +456,11 @@ fun LearnScreen(
                                             revealed = true
                                             speechEngine.playChime("flip")
                                             if (studyMode == StudyMode.ZH_TO_EN) {
-                                                speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                                speechEngine.speakPronunciation(
+                                                    word = currentCard.word,
+                                                    pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                    owner = AudioOwner.STUDY,
+                                                )
                                             }
                                         }
                                     } else Modifier
@@ -434,7 +477,6 @@ fun LearnScreen(
                                 onEditCard = { onEditCard(currentCard) },
                             )
 
-                            // Smooth in-card transition (outer full-height card NEVER resizes!)
                             AnimatedContent(
                                 targetState = revealed,
                                 transitionSpec = {
@@ -465,6 +507,7 @@ fun LearnScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    audioOwner = AudioOwner.STUDY,
                                                 )
                                                 Spacer(Modifier.height(36.dp))
                                                 Text(
@@ -500,6 +543,7 @@ fun LearnScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    audioOwner = AudioOwner.STUDY,
                                                 )
                                                 Spacer(Modifier.height(20.dp))
                                                 QuizPromptBlock(
@@ -516,7 +560,11 @@ fun LearnScreen(
                                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     FilledIconButton(
                                                         onClick = {
-                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                                            speechEngine.speakPronunciation(
+                                                                word = currentCard.word,
+                                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                                owner = AudioOwner.STUDY,
+                                                            )
                                                         },
                                                         modifier = Modifier.size(62.dp),
                                                         colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.learn),
@@ -525,7 +573,12 @@ fun LearnScreen(
                                                     }
                                                     FilledTonalButton(
                                                         onClick = {
-                                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull(), slow = true)
+                                                            speechEngine.speakPronunciation(
+                                                                word = currentCard.word,
+                                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                                slow = true,
+                                                                owner = AudioOwner.STUDY,
+                                                            )
                                                         },
                                                         shape = RoundedCornerShape(999.dp),
                                                     ) { Text("慢读") }
@@ -563,7 +616,6 @@ fun LearnScreen(
                                         }
                                     }
                                 } else {
-                                    // Revealed back content scrolls smoothly INSIDE the fixed-height card
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -582,6 +634,7 @@ fun LearnScreen(
                                             card = currentCard,
                                             speechEngine = speechEngine,
                                             speechLang = settings.speechLang,
+                                            audioOwner = AudioOwner.STUDY,
                                         )
                                         Spacer(Modifier.height(14.dp))
 
@@ -611,10 +664,15 @@ fun LearnScreen(
                     }
                 }
 
-                // FIXED-HEIGHT PINNED BOTTOM BAR (never shifts card height!)
-                val nextGap = SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier)
+                // Honest real-gap label (P1-02) + font-scale-safe min-height bar (P1-05)
+                val remainingOther = (queue.size - 1).coerceAtLeast(0)
+                val effectiveGap = minOf(SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier), remainingOther)
                 val isFinalStage = (stage + 1) >= totalStages
-                val rememberSub = if (isFinalStage) "明日复习" else "+$nextGap 词后再见"
+                val rememberSub = when {
+                    isFinalStage -> if (drillWordIds != null) "通过本词" else "明日复习"
+                    effectiveGap <= 0 -> "本轮再练"
+                    else -> "+${effectiveGap}词后再见"
+                }
 
                 Surface(color = palette.surface, modifier = Modifier.fillMaxWidth()) {
                     Column {
@@ -624,22 +682,27 @@ fun LearnScreen(
                             transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(90)) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(72.dp)
+                                .heightIn(min = 72.dp)
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             label = "learn_bottom_bar",
                         ) { isRevealed ->
                             if (!isRevealed) {
                                 Button(
+                                    enabled = deckPhase == DeckPhase.IDLE,
                                     onClick = {
                                         revealed = true
                                         speechEngine.playChime("flip")
                                         if (studyMode == StudyMode.ZH_TO_EN) {
-                                            speechEngine.speakPronunciation(currentCard.word, currentCard.effectivePronunciations().firstOrNull())
+                                            speechEngine.speakPronunciation(
+                                                word = currentCard.word,
+                                                pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                owner = AudioOwner.STUDY,
+                                            )
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
                                     shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                 ) {
                                     Text(
                                         text = if (studyMode == StudyMode.ZH_TO_EN) "显示英文与发音" else "查看释义与例句",
@@ -649,51 +712,59 @@ fun LearnScreen(
                                 }
                             } else {
                                 Row(
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     FilledTonalButton(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleLearnOutcome(LearnOutcome.AGAIN) },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = palette.dangerSoft,
                                             contentColor = palette.danger,
                                         ),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                        modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("还没记住", fontWeight = FontWeight.Bold)
-                                            Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f))
+                                            Text("还没记住", fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.danger.copy(alpha = 0.8f), maxLines = 1)
                                         }
                                     }
 
                                     Button(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
                                         colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(1.45f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 6.dp),
+                                        modifier = Modifier.weight(1.45f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("记住了", color = Color.White, fontWeight = FontWeight.Bold)
-                                            Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.88f))
+                                            Text("记住了", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.88f), maxLines = 1)
                                         }
                                     }
 
                                     FilledTonalButton(
+                                        enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleLearnOutcome(LearnOutcome.KNOWN_ALREADY) },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = palette.okSoft,
                                             contentColor = palette.ok,
                                         ),
                                         shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.weight(0.9f).fillMaxHeight(),
-                                        contentPadding = PaddingValues(horizontal = 4.dp),
+                                        modifier = Modifier.weight(0.9f).fillMaxHeight().heightIn(min = 52.dp),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("早会了", fontWeight = FontWeight.Bold)
-                                            Text("30天后", style = MaterialTheme.typography.labelSmall, color = palette.ok.copy(alpha = 0.8f))
+                                            Text("早会了", fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(
+                                                if (drillWordIds != null) "跳过" else "30天后",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.ok.copy(alpha = 0.8f),
+                                                maxLines = 1,
+                                            )
                                         }
                                     }
                                 }
@@ -714,7 +785,13 @@ fun LearnScreen(
             title = { Text(relCard.word, style = MaterialTheme.typography.headlineSmall) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PhoneticPillsRow(card = relCard, speechEngine = speechEngine, speechLang = settings.speechLang, centered = false)
+                    PhoneticPillsRow(
+                        card = relCard,
+                        speechEngine = speechEngine,
+                        speechLang = settings.speechLang,
+                        centered = false,
+                        audioOwner = AudioOwner.PREVIEW,
+                    )
                     Text(relCard.meaning, style = MaterialTheme.typography.bodyMedium)
                 }
             },

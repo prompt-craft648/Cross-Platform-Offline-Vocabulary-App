@@ -44,8 +44,10 @@ data class SynthesizedAudio(
 )
 
 /**
- * 100% offline Piper VITS neural speech synthesizer running on Microsoft ONNX Runtime Android.
- * Takes direct IPA phonemes (no "a" or "to" workarounds needed!) and outputs 22,050 Hz studio PCM.
+ * 100% offline Piper VITS neural speech synthesizer running on Microsoft ONNX Runtime Android (1.22.0).
+ * - Byte-budgeted 8 MiB PCM LruCache (prevents unbounded RAM growth on long sentences — P1-05)
+ * - Direct FloatBuffer conversion (avoids redundant full FloatArray copy)
+ * - Supports explicit retry after initialization failure (P1-13)
  */
 class PiperNeuralEngine(private val context: Context) {
 
@@ -53,6 +55,9 @@ class PiperNeuralEngine(private val context: Context) {
         private const val ASSET_MODEL = "tts/en_US-lessac-medium.onnx"
         private const val ASSET_CONFIG = "tts/en_US-lessac-medium.onnx.json"
         private const val LOCAL_MODEL_NAME = "en_US-lessac-medium.onnx"
+        private const val MODEL_CACHE_VERSION = "v1"
+        private const val PCM_CACHE_BUDGET_BYTES = 8 * 1024 * 1024 // 8 MiB
+        private const val MAX_CACHEABLE_BYTES = 540 * 1024 // ~12 seconds @ 22050Hz mono PCM16
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -71,12 +76,20 @@ class PiperNeuralEngine(private val context: Context) {
     var initAttempted: Boolean = false
         private set
 
-    private val pcmCache = object : LruCache<String, SynthesizedAudio>(80) {}
+    @Volatile
+    var lastError: String? = null
+        private set
 
-    suspend fun initialize(): Boolean {
-        if (initAttempted) return isAvailable
+    private val pcmCache = object : LruCache<String, SynthesizedAudio>(PCM_CACHE_BUDGET_BYTES) {
+        override fun sizeOf(key: String, value: SynthesizedAudio): Int = value.pcm.size * 2
+    }
+
+    suspend fun initialize(forceRetry: Boolean = false): Boolean {
+        if (isAvailable && !forceRetry) return true
+        if (initAttempted && !forceRetry) return isAvailable
         return initMutex.withLock {
-            if (initAttempted) return@withLock isAvailable
+            if (isAvailable && !forceRetry) return@withLock true
+            if (initAttempted && !forceRetry) return@withLock isAvailable
             val ok = withContext(Dispatchers.IO) { loadModelInternal() }
             isAvailable = ok
             initAttempted = true
@@ -88,28 +101,42 @@ class PiperNeuralEngine(private val context: Context) {
         return try {
             val assetList = context.assets.list("tts")?.toSet().orEmpty()
             if (LOCAL_MODEL_NAME !in assetList || "$LOCAL_MODEL_NAME.json" !in assetList) {
+                lastError = "未找到内置离线语音模型文件"
                 return false
             }
 
             val configRaw = context.assets.open(ASSET_CONFIG).bufferedReader(Charsets.UTF_8).use { it.readText() }
             val cfg = json.decodeFromString<PiperVoiceConfig>(configRaw)
-            if (cfg.phoneme_id_map.isEmpty()) return false
+            if (cfg.phoneme_id_map.isEmpty()) {
+                lastError = "离线语音音素映射表为空"
+                return false
+            }
 
             val ttsDir = File(context.filesDir, "tts").apply { mkdirs() }
             val localModel = File(ttsDir, LOCAL_MODEL_NAME)
+            val versionStamp = File(ttsDir, "$LOCAL_MODEL_NAME.ver")
 
-            // Copy ONNX file once to filesDir so ONNX Runtime can mmap it without RAM spikes
             val expectedSize = runCatching {
                 context.assets.openFd(ASSET_MODEL).use { it.length }
             }.getOrDefault(-1L)
 
-            if (!localModel.exists() || (expectedSize > 0 && localModel.length() != expectedSize)) {
+            val stampMatches = versionStamp.exists() && versionStamp.readText().trim() == "$MODEL_CACHE_VERSION:$expectedSize"
+            val needsCopy = !localModel.exists() || !stampMatches || (expectedSize > 0 && localModel.length() != expectedSize)
+
+            if (needsCopy) {
                 val tmp = File(ttsDir, "$LOCAL_MODEL_NAME.tmp")
                 context.assets.open(ASSET_MODEL).use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
                 }
-                if (localModel.exists()) localModel.delete()
-                tmp.renameTo(localModel)
+                if (localModel.exists() && !localModel.delete()) {
+                    Log.w("PiperTTS", "Could not delete stale model before atomic replace")
+                }
+                if (!tmp.renameTo(localModel)) {
+                    // Fallback copy if atomic rename fails across mount boundary
+                    tmp.copyTo(localModel, overwrite = true)
+                    tmp.delete()
+                }
+                runCatching { versionStamp.writeText("$MODEL_CACHE_VERSION:$expectedSize") }
             }
 
             val ortEnv = OrtEnvironment.getEnvironment()
@@ -120,30 +147,35 @@ class PiperNeuralEngine(private val context: Context) {
             }
             val ortSession = ortEnv.createSession(localModel.absolutePath, opts)
 
+            runCatching { session?.close() }
             env = ortEnv
             session = ortSession
             voiceConfig = cfg
+            lastError = null
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = t.message ?: t.javaClass.simpleName
+            Log.e("PiperTTS", "Failed to initialize Piper ONNX engine", t)
             false
         }
     }
 
-    /**
-     * Synthesize a Piper-normalized IPA string directly into 16-bit PCM audio.
-     */
     suspend fun synthesizePiperIpa(piperIpa: String, speed: Float = 0.95f): SynthesizedAudio? {
         if (piperIpa.isBlank()) return null
         if (!initialize()) return null
 
         val clampedSpeed = speed.coerceIn(0.6f, 1.4f)
-        val cacheKey = "$piperIpa@${"%.2f".format(clampedSpeed)}"
+        val cacheKey = "$MODEL_CACHE_VERSION|$piperIpa@${"%.2f".format(clampedSpeed)}"
         pcmCache.get(cacheKey)?.let { return it }
 
         return inferMutex.withLock {
             pcmCache.get(cacheKey)?.let { return@withLock it }
             withContext(Dispatchers.Default) {
-                runInference(piperIpa, clampedSpeed)?.also { pcmCache.put(cacheKey, it) }
+                runInference(piperIpa, clampedSpeed)?.also { audio ->
+                    if (audio.pcm.size * 2 <= MAX_CACHEABLE_BYTES) {
+                        pcmCache.put(cacheKey, audio)
+                    }
+                }
             }
         }
     }
@@ -153,7 +185,14 @@ class PiperNeuralEngine(private val context: Context) {
         val ortSession = session ?: return null
         val cfg = voiceConfig ?: return null
 
-        val tokenIds = IpaToPiperMapper.toTokenIds(piperIpa, cfg.phoneme_id_map)
+        val tokResult = IpaToPiperMapper.tokenize(piperIpa, cfg.phoneme_id_map)
+        if (tokResult.unsupportedCodePoints.isNotEmpty()) {
+            Log.w(
+                "PiperTTS",
+                "Skipped unsupported IPA codepoints: ${tokResult.unsupportedCodePoints.joinToString { String(Character.toChars(it)) }}"
+            )
+        }
+        val tokenIds = tokResult.ids
         if (tokenIds.size <= 3) return null
 
         val isSentence = piperIpa.contains(' ')
@@ -168,21 +207,9 @@ class PiperNeuralEngine(private val context: Context) {
         var result: OrtSession.Result? = null
 
         return try {
-            inputTensor = OnnxTensor.createTensor(
-                ortEnv,
-                LongBuffer.wrap(tokenIds),
-                longArrayOf(1L, tokenIds.size.toLong())
-            )
-            lenTensor = OnnxTensor.createTensor(
-                ortEnv,
-                LongBuffer.wrap(longArrayOf(tokenIds.size.toLong())),
-                longArrayOf(1L)
-            )
-            scalesTensor = OnnxTensor.createTensor(
-                ortEnv,
-                FloatBuffer.wrap(scalesArr),
-                longArrayOf(3L)
-            )
+            inputTensor = OnnxTensor.createTensor(ortEnv, LongBuffer.wrap(tokenIds), longArrayOf(1L, tokenIds.size.toLong()))
+            lenTensor = OnnxTensor.createTensor(ortEnv, LongBuffer.wrap(longArrayOf(tokenIds.size.toLong())), longArrayOf(1L))
+            scalesTensor = OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(scalesArr), longArrayOf(3L))
 
             val inputs = mapOf(
                 "input" to inputTensor,
@@ -192,16 +219,16 @@ class PiperNeuralEngine(private val context: Context) {
             result = ortSession.run(inputs)
             val outTensor = result[0] as? OnnxTensor ?: return null
             val fb = outTensor.floatBuffer
-            val floats = FloatArray(fb.remaining())
-            fb.get(floats)
-            if (floats.isEmpty()) return null
+            val count = fb.remaining()
+            if (count <= 0) return null
 
-            val pcm = floatToCleanPcm16(floats, cfg.audio.sample_rate)
+            val pcm = floatBufferToCleanPcm16(fb, count, cfg.audio.sample_rate)
             val synthMs = System.currentTimeMillis() - t0
             val durMs = (pcm.size * 1000L) / cfg.audio.sample_rate
             Log.d("PiperTTS", "IPA=[$piperIpa] synth=${synthMs}ms dur=${durMs}ms")
             SynthesizedAudio(pcm, cfg.audio.sample_rate)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e("PiperTTS", "ONNX synthesis failed for [$piperIpa]: ${t.message}")
             null
         } finally {
             runCatching { result?.close() }
@@ -211,30 +238,40 @@ class PiperNeuralEngine(private val context: Context) {
         }
     }
 
-    private fun floatToCleanPcm16(samples: FloatArray, sampleRate: Int): ShortArray {
+    /**
+     * Converts directly from ORT FloatBuffer to click-free normalized PCM16 without allocating
+     * an extra intermediate FloatArray.
+     */
+    private fun floatBufferToCleanPcm16(fb: FloatBuffer, count: Int, sampleRate: Int): ShortArray {
+        val basePos = fb.position()
         var peak = 0.01f
-        for (s in samples) {
-            val a = abs(s)
+        for (i in 0 until count) {
+            val a = abs(fb.get(basePos + i))
             if (a > peak) peak = a
         }
         val gain = if (peak > 0.96f) 0.96f / peak else 1.0f
-        val fadeSamples = min(samples.size / 4, max(1, (sampleRate * 0.008f).toInt()))
-        val out = ShortArray(samples.size)
+        val fadeSamples = min(count / 4, max(1, (sampleRate * 0.008f).toInt()))
+        val out = ShortArray(count)
 
-        for (i in samples.indices) {
+        for (i in 0 until count) {
             var envMul = 1.0f
             if (i < fadeSamples) {
                 envMul = i.toFloat() / fadeSamples
-            } else if (i >= samples.size - fadeSamples) {
-                envMul = (samples.size - 1 - i).toFloat() / fadeSamples
+            } else if (i >= count - fadeSamples) {
+                envMul = (count - 1 - i).toFloat() / fadeSamples
             }
-            val v = (samples[i] * gain * envMul).coerceIn(-1.0f, 1.0f)
+            val v = (fb.get(basePos + i) * gain * envMul).coerceIn(-1.0f, 1.0f)
             out[i] = (v * 32767.0f).toInt().toShort()
         }
         return out
     }
 
+    fun trimMemory() {
+        pcmCache.trimToSize(PCM_CACHE_BUDGET_BYTES / 4)
+    }
+
     fun close() {
+        pcmCache.evictAll()
         runCatching { session?.close() }
         session = null
     }

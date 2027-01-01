@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.DateUtil
 import com.beizeng.wordapp.core.SrsEngine
@@ -22,7 +23,12 @@ import com.beizeng.wordapp.core.WordbookParser
 import com.beizeng.wordapp.model.*
 import com.beizeng.wordapp.ui.MainUiState
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
 @Composable
@@ -30,8 +36,11 @@ fun SettingsScreen(
     state: MainUiState,
     speechEngine: SpeechEngine,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
-    onExportBackupJson: suspend () -> String,
-    onRestoreBackupJson: (String) -> Unit,
+    onBuildBackupJson: suspend () -> String,
+    onMarkBackupCompleted: () -> Unit,
+    onInspectBackupJson: suspend (String) -> Result<BackupInspection>,
+    onRestoreBackupJson: (String, (Boolean) -> Unit) -> Unit,
+    onRetryNeuralSpeech: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
     val palette = WordAppTheme.palette
@@ -40,30 +49,68 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var pendingBackupText by remember { mutableStateOf<String?>(null) }
+    var pendingRestoreRaw by remember { mutableStateOf<String?>(null) }
+    var pendingRestoreInfo by remember { mutableStateOf<BackupInspection?>(null) }
+    var isRestoring by remember { mutableStateOf(false) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val payload = pendingBackupText
-        if (uri != null && payload != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            }.onSuccess { onShowToast("完整备份已保存（与网页版互通）") }
-                .onFailure { onShowToast("导出失败：${it.message}") }
-        }
         pendingBackupText = null
+        if (uri != null && payload != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use {
+                            it.write(payload.toByteArray(Charsets.UTF_8))
+                        } ?: error("无法打开输出文件")
+                    }
+                }
+                res.onSuccess {
+                    // Only stamp lastBackupAt AFTER SAF file write actually succeeds (P0-01)!
+                    onMarkBackupCompleted()
+                    onShowToast("完整备份已保存（与网页版互通）")
+                }.onFailure {
+                    onShowToast("导出失败：${it.message}")
+                }
+            }
+        }
     }
 
     val restoreBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull()?.let { bytes ->
-                onRestoreBackupJson(WordbookParser.decodeSmart(bytes))
+            scope.launch {
+                val decoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull()?.let { WordbookParser.decodeSmart(it) }
+                }
+                if (decoded == null) {
+                    onShowToast("无法读取备份文件")
+                    return@launch
+                }
+                val inspected = onInspectBackupJson(decoded)
+                inspected.onSuccess { info ->
+                    pendingRestoreRaw = decoded
+                    pendingRestoreInfo = info
+                }.onFailure { err ->
+                    onShowToast("恢复已拦截：${err.message ?: "不是有效的倍增词典备份"}")
+                }
             }
         }
     }
 
     val intervalPreview = remember(s.intervalMultiplier) {
         SrsEngine.getIntervalSequencePreview(s.intervalMultiplier, 6).joinToString("→") + "天"
+    }
+
+    val lastBackupLabel = remember(s.lastBackupAt) {
+        s.lastBackupAt?.let { ts ->
+            runCatching {
+                Instant.ofEpochMilli(ts)
+                    .atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+            }.getOrNull()
+        }
     }
 
     LazyColumn(
@@ -75,31 +122,59 @@ fun SettingsScreen(
             Text("设置", style = MaterialTheme.typography.headlineSmall, color = palette.text)
         }
 
-        // Section 1: Offline Neural Voice & Bluetooth
+        // Section 1: Pure Offline IPA Neural Voice & Bluetooth (P0-09: ZERO system TTS toggle!)
         item {
-            SettingsGroup(title = "语音与蓝牙") {
+            SettingsGroup(title = "纯离线 IPA 神经语音与蓝牙") {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (state.speechStatus.neuralReady) "离线 IPA 神经人声就绪" else "正在初始化离线人声...",
+                            text = state.speechStatus.activeEngineLabel,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (state.speechStatus.neuralReady) palette.ok else palette.warn,
+                            color = when {
+                                state.speechStatus.neuralReady -> palette.ok
+                                state.speechStatus.neuralLoading -> palette.learn
+                                else -> palette.danger
+                            },
                         )
                         Text(
-                            text = if (state.speechStatus.bluetoothConnected) "已连接蓝牙 · 自动防吞音" else "22kHz 音标直出 · 零 to/a",
+                            text = state.speechStatus.errorMessage
+                                ?: if (state.speechStatus.bluetoothConnected) "已连接蓝牙 · 自动无声保活防吞音"
+                                else "22kHz Piper VITS 音标直出 · 零联网 · 零 to/a 拼接",
                             style = MaterialTheme.typography.labelSmall,
-                            color = palette.muted,
+                            color = if (state.speechStatus.errorMessage != null) palette.danger else palette.muted,
                         )
                     }
-                    Switch(
-                        checked = s.useNeuralVoice,
-                        onCheckedChange = { v -> onUpdateSettings { it.copy(useNeuralVoice = v) } },
-                    )
+                    when {
+                        state.speechStatus.neuralLoading -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = palette.learn,
+                            )
+                        }
+                        !state.speechStatus.neuralReady -> {
+                            FilledTonalButton(
+                                onClick = onRetryNeuralSpeech,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("重试")
+                            }
+                        }
+                        else -> {
+                            Icon(
+                                Icons.Rounded.Verified,
+                                contentDescription = "离线语音就绪",
+                                tint = palette.ok,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                 }
 
                 // Compact 4-button Audition Strip
@@ -108,16 +183,32 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     AuditionChip("n. record", Modifier.weight(1f)) {
-                        speechEngine.speakPronunciation("record", PronunciationEntry("n.", "/ˈrekərd/", "/ˈrekərd/", "/ˈrekɔːd/"))
+                        speechEngine.speakPronunciation(
+                            word = "record",
+                            pron = PronunciationEntry("n.", "/ˈrekərd/", "/ˈrekərd/", "/ˈrekɔːd/"),
+                            owner = AudioOwner.PREVIEW,
+                        )
                     }
                     AuditionChip("v. record", Modifier.weight(1f)) {
-                        speechEngine.speakPronunciation("record", PronunciationEntry("v.", "/rɪˈkɔːrd/", "/rɪˈkɔːrd/", "/rɪˈkɔːd/"))
+                        speechEngine.speakPronunciation(
+                            word = "record",
+                            pron = PronunciationEntry("v.", "/rɪˈkɔːrd/", "/rɪˈkɔːrd/", "/rɪˈkɔːd/"),
+                            owner = AudioOwner.PREVIEW,
+                        )
                     }
                     AuditionChip("慢读", Modifier.weight(0.75f)) {
-                        speechEngine.speakPronunciation("versatile", PronunciationEntry("adj.", "/ˈvɜːrsətl/", "/ˈvɜːrsətl/", "/ˈvɜːsətaɪl/"), slow = true)
+                        speechEngine.speakPronunciation(
+                            word = "versatile",
+                            pron = PronunciationEntry("adj.", "/ˈvɜːrsətl/", "/ˈvɜːrsətl/", "/ˈvɜːsətaɪl/"),
+                            slow = true,
+                            owner = AudioOwner.PREVIEW,
+                        )
                     }
                     AuditionChip("例句", Modifier.weight(0.75f)) {
-                        speechEngine.speakSentence("They broke the world record and will record a new album.")
+                        speechEngine.speakSentence(
+                            sentence = "They broke the world record and will record a new album.",
+                            owner = AudioOwner.PREVIEW,
+                        )
                     }
                 }
 
@@ -125,8 +216,12 @@ fun SettingsScreen(
 
                 DropdownSettingRow(
                     title = "默认音标显示",
+                    subtitle = if (s.speechLang == "en-GB") "当前离线声线为美式模型，将按英式音标近似合成" else null,
                     currentLabel = if (s.speechLang == "en-GB") "英式 UK" else "美式 US",
-                    options = listOf("en-US" to "美式 US", "en-GB" to "英式 UK"),
+                    options = listOf(
+                        "en-US" to "美式 US（原生美音）",
+                        "en-GB" to "英式 UK（英式音标 · 美音近似）",
+                    ),
                     onSelect = { v -> onUpdateSettings { it.copy(speechLang = v) } },
                 )
 
@@ -179,7 +274,7 @@ fun SettingsScreen(
             }
         }
 
-        // Section 2: Learning & SRS Algorithm (Clean iOS-style Rows!)
+        // Section 2: Learning & SRS Algorithm
         item {
             SettingsGroup(title = "记忆算法与计划") {
                 DropdownSettingRow(
@@ -268,36 +363,113 @@ fun SettingsScreen(
         // Section 4: Local Offline Backup
         item {
             SettingsGroup(title = "本地离线数据（无联网权限 · 兼容网页版）") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            scope.launch {
-                                pendingBackupText = onExportBackupJson()
-                                exportBackupLauncher.launch("倍增词典备份-${DateUtil.todayKey()}.json")
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (lastBackupLabel != null) "上次备份：$lastBackupLabel" else "尚未导出本地备份（建议定期备份）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("导出备份")
-                    }
-                    OutlinedButton(
-                        onClick = { restoreBackupLauncher.launch(arrayOf("application/json", "*/*")) },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("恢复备份")
+                        FilledTonalButton(
+                            onClick = {
+                                scope.launch {
+                                    pendingBackupText = onBuildBackupJson()
+                                    exportBackupLauncher.launch("倍增词典备份-${DateUtil.todayKey()}.json")
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("导出备份")
+                        }
+                        OutlinedButton(
+                            onClick = { restoreBackupLauncher.launch(arrayOf("application/json", "*/*")) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("恢复备份")
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Explicit secondary confirmation before destructive backup overwrite (P0-01)
+    val info = pendingRestoreInfo
+    val rawToRestore = pendingRestoreRaw
+    if (info != null && rawToRestore != null) {
+        val exportedLabel = remember(info.exportedAt) {
+            if (info.exportedAt > 0L) {
+                runCatching {
+                    Instant.ofEpochMilli(info.exportedAt)
+                        .atZone(ZoneId.systemDefault())
+                        .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+                }.getOrNull()
+            } else null
+        }
+        val shrunkWarning = info.wordCount < state.words.size
+        AlertDialog(
+            onDismissRequest = {
+                if (!isRestoring) {
+                    pendingRestoreInfo = null
+                    pendingRestoreRaw = null
+                }
+            },
+            title = { Text("确认覆盖本地词库？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "当前本地共有 ${state.books.size} 本词书、${state.words.size} 个单词。\n" +
+                            "恢复后将完全替换为备份中的 ${info.bookCount} 本词书、${info.wordCount} 个单词、${info.logCount} 天学习记录" +
+                            (exportedLabel?.let { "（备份时间：$it）" } ?: "") + "。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (shrunkWarning) {
+                        Text(
+                            text = "注意：备份中的单词数少于当前本地词库（将减少 ${state.words.size - info.wordCount} 词），建议先导出当前数据以防丢失。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.danger,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isRestoring,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger),
+                    onClick = {
+                        isRestoring = true
+                        onRestoreBackupJson(rawToRestore) { ok ->
+                            isRestoring = false
+                            if (ok) {
+                                pendingRestoreInfo = null
+                                pendingRestoreRaw = null
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (isRestoring) "正在恢复..." else "确认覆盖恢复")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isRestoring,
+                    onClick = {
+                        pendingRestoreInfo = null
+                        pendingRestoreRaw = null
+                    },
+                ) { Text("取消") }
+            },
+        )
     }
 }
 

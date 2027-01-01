@@ -11,10 +11,21 @@ class WordAppApplication : Application() {
     val database: AppDatabase by lazy { AppDatabase.getInstance(this) }
     val settingsRepo: SettingsRepository by lazy { SettingsRepository(this) }
     val repository: WordRepository by lazy { WordRepository(this, database, settingsRepo) }
-    val speechEngine: SpeechEngine by lazy { SpeechEngine(this) }
+
+    private val speechEngineDelegate = lazy { SpeechEngine(this) }
+    val speechEngine: SpeechEngine by speechEngineDelegate
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN && speechEngineDelegate.isInitialized()) {
+            speechEngine.piper.trimMemory()
+        }
+    }
 
     override fun onTerminate() {
-        speechEngine.release()
+        if (speechEngineDelegate.isInitialized()) {
+            speechEngine.release()
+        }
         super.onTerminate()
     }
 }

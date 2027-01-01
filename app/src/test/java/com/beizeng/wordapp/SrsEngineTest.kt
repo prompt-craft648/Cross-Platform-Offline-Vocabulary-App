@@ -65,28 +65,131 @@ class SrsEngineTest {
 
         val known = SrsEngine.applyReviewRating(card, ReviewRating.KNOWN, "2026-06-01", 1.5, 18)
         assertFalse(known.shouldRequeueInSession)
+        assertTrue(known.mutatesSchedule)
         assertEquals(18, known.updatedCard.intervalDays)
         assertEquals(WordStatus.MASTERED.wire, known.updatedCard.status)
         assertEquals("2026-06-19", known.updatedCard.nextReviewDate)
 
         val fuzzy = SrsEngine.applyReviewRating(card, ReviewRating.FUZZY, "2026-06-01", 1.5, 18)
         assertTrue(fuzzy.shouldRequeueInSession)
+        assertTrue(fuzzy.mutatesSchedule)
         assertEquals(12, fuzzy.updatedCard.intervalDays)
         assertEquals("2026-06-13", fuzzy.updatedCard.nextReviewDate)
 
         val forgot = SrsEngine.applyReviewRating(card, ReviewRating.FORGOT, "2026-06-01", 1.5, 18)
         assertTrue(forgot.shouldRequeueInSession)
+        assertTrue(forgot.mutatesSchedule)
         assertEquals(1, forgot.updatedCard.intervalDays)
         assertEquals(1, forgot.updatedCard.lapses)
         assertEquals("2026-06-02", forgot.updatedCard.nextReviewDate)
     }
 
     @Test
-    fun computeSpellingDiff_usesLcsAlignmentWithoutCascadingErrors() {
-        val diff = SrsEngine.computeSpellingDiff("record", "rcord")
-        val okCount = diff.count { it.state == DiffCharState.OK }
-        assertEquals(5, okCount)
-        assertEquals(DiffCharState.ERR, diff[1].state) // missing 'e' only flags index 1
+    fun applyReviewAttempt_retryAndDrillNeverDoubleMultiplyOrMutateSchedule() {
+        // P0-04 regression: 18d card rated FUZZY -> requeued as RETRY -> rated KNOWN MUST stay 18d, NOT 27d!
+        val card18d = WordCard(
+            id = "c18",
+            bookId = "b1",
+            word = "ubiquitous",
+            meaning = "adj. 无处不在的",
+            status = WordStatus.MASTERED.wire,
+            intervalDays = 18,
+            reps = 6,
+            lapses = 0,
+            nextReviewDate = "2026-06-01",
+        )
+        val fuzzyDue = SrsEngine.applyReviewAttempt(
+            card = card18d,
+            rating = ReviewRating.FUZZY,
+            attemptType = ReviewAttemptType.DUE,
+            todayKey = "2026-06-01",
+            multiplier = 1.5,
+            masteryThresholdDays = 18,
+        )
+        assertTrue(fuzzyDue.shouldRequeueInSession)
+        assertTrue(fuzzyDue.mutatesSchedule)
+        assertEquals(18, fuzzyDue.updatedCard.intervalDays)
+        assertEquals("2026-06-19", fuzzyDue.updatedCard.nextReviewDate)
+
+        val retryKnown = SrsEngine.applyReviewAttempt(
+            card = fuzzyDue.updatedCard,
+            rating = ReviewRating.KNOWN,
+            attemptType = ReviewAttemptType.RETRY,
+            todayKey = "2026-06-01",
+            multiplier = 1.5,
+            masteryThresholdDays = 18,
+        )
+        assertFalse(retryKnown.shouldRequeueInSession)
+        assertFalse(retryKnown.mutatesSchedule)
+        assertEquals(18, retryKnown.updatedCard.intervalDays)
+        assertEquals("2026-06-19", retryKnown.updatedCard.nextReviewDate)
+
+        // Same for FORGOT (1d) -> RETRY KNOWN must stay 1d (NOT 2d!)
+        val forgotDue = SrsEngine.applyReviewAttempt(
+            card = card18d,
+            rating = ReviewRating.FORGOT,
+            attemptType = ReviewAttemptType.DUE,
+            todayKey = "2026-06-01",
+            multiplier = 1.5,
+            masteryThresholdDays = 18,
+        )
+        assertEquals(1, forgotDue.updatedCard.intervalDays)
+        val forgotRetryKnown = SrsEngine.applyReviewAttempt(
+            card = forgotDue.updatedCard,
+            rating = ReviewRating.KNOWN,
+            attemptType = ReviewAttemptType.RETRY,
+            todayKey = "2026-06-01",
+            multiplier = 1.5,
+            masteryThresholdDays = 18,
+        )
+        assertFalse(forgotRetryKnown.mutatesSchedule)
+        assertEquals(1, forgotRetryKnown.updatedCard.intervalDays)
+
+        // DRILL never mutates schedule on KNOWN, FUZZY, or FORGOT
+        val drillForgot = SrsEngine.applyReviewAttempt(
+            card = card18d,
+            rating = ReviewRating.FORGOT,
+            attemptType = ReviewAttemptType.DRILL,
+            todayKey = "2026-06-01",
+            multiplier = 1.5,
+            masteryThresholdDays = 18,
+        )
+        assertTrue(drillForgot.shouldRequeueInSession)
+        assertFalse(drillForgot.mutatesSchedule)
+        assertEquals(card18d, drillForgot.updatedCard)
+    }
+
+    @Test
+    fun isHardWord_strictlyExcludesNewWordsEvenWhenStarred() {
+        // P0-05 regression: strict separation between Learn (NEW) and Review (HARD_WORDS)
+        val starredNew = WordCard(
+            id = "n1",
+            bookId = "b1",
+            word = "ephemeral",
+            meaning = "adj. 短暂的",
+            status = WordStatus.NEW.wire,
+            starred = true,
+            lapses = 0,
+        )
+        val starredReviewed = starredNew.copy(id = "r1", status = WordStatus.REVIEW.wire, intervalDays = 3)
+        val lapsedReviewed = starredNew.copy(id = "r2", status = WordStatus.LEARNING.wire, starred = false, lapses = 2)
+
+        assertFalse(SrsEngine.isHardWord(starredNew))
+        assertTrue(SrsEngine.isBookmarkedOrHard(starredNew))
+        assertTrue(SrsEngine.isHardWord(starredReviewed))
+        assertTrue(SrsEngine.isHardWord(lapsedReviewed))
+    }
+
+    @Test
+    fun computeSpellingDiff_marksMissingAndExtraCharactersClearly() {
+        val missingDiff = SrsEngine.computeSpellingDiff("record", "rcord")
+        assertEquals(5, missingDiff.count { it.state == DiffCharState.OK })
+        assertTrue(missingDiff.any { it.char == 'e' && (it.state == DiffCharState.MISS || it.state == DiffCharState.ERR) })
+
+        // P1-10 regression: extra character in typed word ("cart" vs "cat") must surface as EXTRA
+        val extraDiff = SrsEngine.computeSpellingDiff("cat", "cart")
+        assertEquals(3, extraDiff.count { it.state == DiffCharState.OK })
+        assertTrue(extraDiff.any { it.char == 'r' && it.state == DiffCharState.EXTRA })
     }
 
     @Test

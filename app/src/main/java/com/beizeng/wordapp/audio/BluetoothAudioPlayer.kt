@@ -1,7 +1,11 @@
 package com.beizeng.wordapp.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -10,22 +14,31 @@ import android.media.AudioTrack
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.random.Random
 
+sealed interface PlaybackResult {
+    data object Completed : PlaybackResult
+    data object Interrupted : PlaybackResult
+    data object FocusDenied : PlaybackResult
+    data object RouteLost : PlaybackResult
+    data object TimedOut : PlaybackResult
+    data class Failed(val reason: String) : PlaybackResult
+}
+
 /**
- * Native Android PCM AudioTrack player engineered for zero stutter, instant interruption,
- * and Bluetooth earbud protection:
- * - Monotonic playback generation token (`playbackGen`) guarantees an old word stops within 1ms
- *   when switching to the next word and can NEVER abandon audio focus of or interfere with newer speech.
- * - Uses AudioTrack MODE_STATIC for clips <= 10s so full sentences never underrun.
- * - Detects Bluetooth A2DP / BLE / SCO devices and maintains -90 dBFS keep-alive + cold pre-roll.
+ * Native Android PCM AudioTrack player engineered for zero stutter, strict audio focus
+ * compliance, instant Bluetooth disconnect protection (`ACTION_AUDIO_BECOMING_NOISY`),
+ * and monotonic generation safety (`playbackGen`).
  */
 class BluetoothAudioPlayer(context: Context) {
 
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val audioAttributes = AudioAttributes.Builder()
@@ -33,12 +46,37 @@ class BluetoothAudioPlayer(context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
 
-    private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(audioAttributes)
-        .setWillPauseWhenDucked(false)
-        .build()
+    @Volatile
+    private var onFocusLostCallback: (() -> Unit)? = null
+
+    @Volatile
+    private var onBecomingNoisyCallback: (() -> Unit)? = null
+
+    @Volatile
+    private var onDeviceChangedCallback: (() -> Unit)? = null
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // For language learning, pause cleanly instead of talking over calls/WeChat voice
+                stopPlayback()
+                onFocusLostCallback?.invoke()
+            }
+        }
+    }
+
+    private val transientFocusRequest: AudioFocusRequest =
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(audioAttributes)
+            .setOnAudioFocusChangeListener(focusChangeListener)
+            .setWillPauseWhenDucked(true)
+            .build()
 
     private val playbackGen = AtomicLong(0L)
+    private val keepAliveGen = AtomicLong(0L)
+    private val keepAliveMutex = Mutex()
 
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -50,6 +88,54 @@ class BluetoothAudioPlayer(context: Context) {
     private var keepAliveStartedAt: Long = 0L
 
     private var keepAliveIdleJob: Job? = null
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                Log.i("PiperTTS", "Audio becoming noisy (earbuds disconnected) -> pausing immediately")
+                stopPlayback()
+                stopKeepAlive()
+                onBecomingNoisyCallback?.invoke()
+            }
+        }
+    }
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            onDeviceChangedCallback?.invoke()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (!isBluetoothOutputConnected()) {
+                stopKeepAlive()
+            }
+            onDeviceChangedCallback?.invoke()
+        }
+    }
+
+    init {
+        runCatching {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appContext.registerReceiver(noisyReceiver, filter)
+            }
+        }
+        runCatching {
+            audioManager.registerAudioDeviceCallback(deviceCallback, null)
+        }
+    }
+
+    fun setListeners(
+        onFocusLost: (() -> Unit)? = null,
+        onBecomingNoisy: (() -> Unit)? = null,
+        onDeviceChanged: (() -> Unit)? = null,
+    ) {
+        onFocusLostCallback = onFocusLost
+        onBecomingNoisyCallback = onBecomingNoisy
+        onDeviceChangedCallback = onDeviceChanged
+    }
 
     fun isBluetoothOutputConnected(): Boolean {
         return try {
@@ -72,50 +158,64 @@ class BluetoothAudioPlayer(context: Context) {
     }
 
     fun ensureKeepAlive(enabled: Boolean) {
-        if (!enabled) {
+        if (!enabled || !isBluetoothOutputConnected()) {
             stopKeepAlive()
             return
         }
+        val myKaGen = keepAliveGen.incrementAndGet()
         keepAliveIdleJob?.cancel()
         keepAliveIdleJob = scope.launch {
             delay(90_000L)
-            stopKeepAlive()
+            if (keepAliveGen.get() == myKaGen) {
+                stopKeepAlive()
+            }
         }
 
-        val existing = keepAliveTrack
-        if (existing != null && existing.playState == AudioTrack.PLAYSTATE_PLAYING) return
-
         scope.launch {
-            try {
-                val sampleRate = 16000
-                val samples = ShortArray(sampleRate) { if (Random.nextBoolean()) 1 else -1 }
-                val bytesLen = samples.size * 2
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(audioAttributes)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(bytesLen)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
+            keepAliveMutex.withLock {
+                if (keepAliveGen.get() != myKaGen || !isBluetoothOutputConnected()) return@withLock
+                val existing = keepAliveTrack
+                if (existing != null && existing.playState == AudioTrack.PLAYSTATE_PLAYING) return@withLock
+                try {
+                    val sampleRate = 16000
+                    val samples = ShortArray(sampleRate) { if (Random.nextBoolean()) 1 else -1 }
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(audioAttributes)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(samples.size * 2)
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build()
 
-                track.write(samples, 0, samples.size)
-                track.setLoopPoints(0, samples.size, -1)
-                track.play()
-                keepAliveTrack?.release()
-                keepAliveTrack = track
-                keepAliveStartedAt = System.currentTimeMillis()
-            } catch (_: Throwable) {
-                // Ignore restricted audio environments
+                    val written = track.write(samples, 0, samples.size)
+                    if (written != samples.size || keepAliveGen.get() != myKaGen) {
+                        runCatching { track.release() }
+                        return@withLock
+                    }
+                    track.setLoopPoints(0, samples.size, -1)
+                    track.play()
+                    keepAliveTrack?.let { old ->
+                        runCatching {
+                            if (old.playState == AudioTrack.PLAYSTATE_PLAYING) old.stop()
+                            old.release()
+                        }
+                    }
+                    keepAliveTrack = track
+                    keepAliveStartedAt = System.currentTimeMillis()
+                } catch (_: Throwable) {
+                    // Gracefully ignore restricted environments
+                }
             }
         }
     }
 
     fun stopKeepAlive() {
+        keepAliveGen.incrementAndGet()
         keepAliveIdleJob?.cancel()
         keepAliveIdleJob = null
         val track = keepAliveTrack
@@ -144,25 +244,23 @@ class BluetoothAudioPlayer(context: Context) {
         }
     }
 
-    /**
-     * Immediately invalidates any in-flight playback and stops current AudioTrack.
-     */
     fun stopPlayback() {
         playbackGen.incrementAndGet()
         releaseTrackOnly()
+        runCatching { audioManager.abandonAudioFocusRequest(transientFocusRequest) }
     }
 
     /**
      * Play 16-bit mono PCM audio synchronously on IO dispatcher.
-     * Returns `true` ONLY if playback completed naturally without being interrupted/superseded.
+     * Strictly verifies audio focus, write completeness, and playback head completion.
      */
     suspend fun playPcm(
         pcm: ShortArray,
         sampleRate: Int,
         bluetoothKeepAlive: Boolean,
         bluetoothPreRollMs: Int,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (pcm.isEmpty()) return@withContext false
+    ): PlaybackResult = withContext(Dispatchers.IO) {
+        if (pcm.isEmpty()) return@withContext PlaybackResult.Failed("empty_pcm")
 
         val myGen = playbackGen.incrementAndGet()
         releaseTrackOnly()
@@ -182,116 +280,149 @@ class BluetoothAudioPlayer(context: Context) {
         val leadSamples = (sampleRate * leadMs) / 1000
         val tailSamples = (sampleRate * tailMs) / 1000
 
-        val padded = ShortArray(leadSamples + pcm.size + tailSamples)
-        for (i in 0 until leadSamples) {
-            padded[i] = if (i % 2 == 0) 1 else -1
+        val padded = if (leadSamples == 0 && tailSamples == 0) {
+            pcm
+        } else {
+            ShortArray(leadSamples + pcm.size + tailSamples).also { arr ->
+                for (i in 0 until leadSamples) {
+                    arr[i] = if (i % 2 == 0) 1 else -1
+                }
+                System.arraycopy(pcm, 0, arr, leadSamples, pcm.size)
+            }
         }
-        System.arraycopy(pcm, 0, padded, leadSamples, pcm.size)
 
         if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
-            return@withContext false
+            return@withContext PlaybackResult.Interrupted
         }
 
-        runCatching { audioManager.requestAudioFocus(focusRequest) }
-
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(8192)
-
-        val totalBytes = padded.size * 2
-        val targetBufBytes = maxOf(minBuf * 4, sampleRate * 2 * 3 / 5)
-        val useStatic = totalBytes <= sampleRate * 2 * 10
-        val bufBytes = if (useStatic) maxOf(totalBytes, minBuf) else targetBufBytes
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(audioAttributes)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufBytes)
-            .setTransferMode(if (useStatic) AudioTrack.MODE_STATIC else AudioTrack.MODE_STREAM)
-            .build()
-
-        // Double check we weren't superseded while allocating AudioTrack
-        if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
-            runCatching { track.release() }
-            return@withContext false
+        val focusResult = runCatching { audioManager.requestAudioFocus(transientFocusRequest) }
+            .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            Log.w("PiperTTS", "AudioFocus denied: code=$focusResult")
+            return@withContext PlaybackResult.FocusDenied
         }
 
-        activeTrack = track
-        var completedNaturally = false
+        var track: AudioTrack? = null
         try {
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(8192)
+
+            val totalBytes = padded.size * 2
+            val targetBufBytes = maxOf(minBuf * 4, sampleRate * 2 * 3 / 5)
+            val useStatic = totalBytes <= sampleRate * 2 * 10
+            val bufBytes = if (useStatic) maxOf(totalBytes, minBuf) else targetBufBytes
+
+            track = AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufBytes)
+                .setTransferMode(if (useStatic) AudioTrack.MODE_STATIC else AudioTrack.MODE_STREAM)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                return@withContext PlaybackResult.Failed("track_uninitialized")
+            }
+
+            if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
+                return@withContext PlaybackResult.Interrupted
+            }
+
+            activeTrack = track
+            val expectedMs = (padded.size.toLong() * 1000L) / sampleRate
+
             if (useStatic) {
-                track.write(padded, 0, padded.size)
-                if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) return@withContext false
+                val written = track.write(padded, 0, padded.size)
+                if (written < padded.size) {
+                    return@withContext PlaybackResult.Failed("short_static_write:$written/${padded.size}")
+                }
+                if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
+                    return@withContext PlaybackResult.Interrupted
+                }
                 track.play()
-                val expectedMs = (padded.size.toLong() * 1000L) / sampleRate
-                val deadline = System.currentTimeMillis() + expectedMs + 400L
+                val deadline = System.currentTimeMillis() + expectedMs + 650L
+                var reachedEnd = false
                 while (currentCoroutineContext().isActive && playbackGen.get() == myGen && System.currentTimeMillis() < deadline) {
                     val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
-                    if (head >= padded.size - 128) break
+                    if (head >= padded.size - 128) {
+                        reachedEnd = true
+                        break
+                    }
                     delay(25L)
                 }
-                completedNaturally = currentCoroutineContext().isActive && playbackGen.get() == myGen
+                return@withContext when {
+                    !currentCoroutineContext().isActive || playbackGen.get() != myGen -> PlaybackResult.Interrupted
+                    reachedEnd -> PlaybackResult.Completed
+                    else -> PlaybackResult.TimedOut
+                }
             } else {
                 val prefillSamples = minOf(padded.size, bufBytes / 2)
                 var offset = 0
                 if (prefillSamples > 0) {
                     val w = track.write(padded, 0, prefillSamples, AudioTrack.WRITE_BLOCKING)
-                    if (w > 0) offset += w
+                    if (w <= 0) return@withContext PlaybackResult.Failed("prefill_write:$w")
+                    offset += w
                 }
-                if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) return@withContext false
+                if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
+                    return@withContext PlaybackResult.Interrupted
+                }
                 track.play()
                 val chunkSize = 4096
                 while (offset < padded.size && currentCoroutineContext().isActive && playbackGen.get() == myGen) {
                     val count = minOf(chunkSize, padded.size - offset)
                     val written = track.write(padded, offset, count, AudioTrack.WRITE_BLOCKING)
-                    if (written <= 0) break
+                    if (written <= 0) {
+                        return@withContext if (playbackGen.get() != myGen) PlaybackResult.Interrupted
+                        else PlaybackResult.Failed("stream_write:$written")
+                    }
                     offset += written
                 }
-                if (currentCoroutineContext().isActive && playbackGen.get() == myGen) {
-                    val deadline = System.currentTimeMillis() + 1200L
-                    while (currentCoroutineContext().isActive && playbackGen.get() == myGen && System.currentTimeMillis() < deadline) {
-                        val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
-                        if (head >= padded.size - 256) break
-                        delay(25L)
+                if (!currentCoroutineContext().isActive || playbackGen.get() != myGen) {
+                    return@withContext PlaybackResult.Interrupted
+                }
+                val deadline = System.currentTimeMillis() + 1400L
+                var reachedEnd = false
+                while (currentCoroutineContext().isActive && playbackGen.get() == myGen && System.currentTimeMillis() < deadline) {
+                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
+                    if (head >= padded.size - 256) {
+                        reachedEnd = true
+                        break
                     }
-                    completedNaturally = currentCoroutineContext().isActive && playbackGen.get() == myGen
+                    delay(25L)
+                }
+                return@withContext when {
+                    !currentCoroutineContext().isActive || playbackGen.get() != myGen -> PlaybackResult.Interrupted
+                    reachedEnd -> PlaybackResult.Completed
+                    else -> PlaybackResult.TimedOut
                 }
             }
-            val underruns = runCatching { track.underrunCount }.getOrDefault(0)
-            if (underruns > 0) {
-                Log.w("PiperTTS", "AudioTrack underruns=$underruns (static=$useStatic, samples=${padded.size})")
-            }
-            completedNaturally
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
-            false
+        } catch (t: Throwable) {
+            PlaybackResult.Failed(t.message ?: t.javaClass.simpleName)
         } finally {
-            if (activeTrack === track) {
-                activeTrack = null
+            val t = track
+            if (t != null) {
+                if (activeTrack === t) activeTrack = null
+                runCatching {
+                    if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.stop()
+                    t.release()
+                }
             }
-            runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
-                track.release()
-            }
-            // Only abandon focus if NO newer playback has already taken over!
             if (playbackGen.get() == myGen) {
-                runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
+                runCatching { audioManager.abandonAudioFocusRequest(transientFocusRequest) }
             }
         }
     }
 
-    /**
-     * Synthesize subtle tactile offline sound chimes (zero external audio files).
-     */
     fun playChime(type: String, enabled: Boolean) {
         if (!enabled) return
         scope.launch {
@@ -338,5 +469,12 @@ class BluetoothAudioPlayer(context: Context) {
                 // Ignore
             }
         }
+    }
+
+    fun release() {
+        stopPlayback()
+        stopKeepAlive()
+        runCatching { appContext.unregisterReceiver(noisyReceiver) }
+        runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
     }
 }
