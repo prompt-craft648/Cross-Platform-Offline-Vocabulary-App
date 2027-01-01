@@ -328,7 +328,10 @@ class BluetoothAudioPlayer(context: Context) {
                 .setTransferMode(if (useStatic) AudioTrack.MODE_STATIC else AudioTrack.MODE_STREAM)
                 .build()
 
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
+            // Note: MODE_STATIC tracks legitimately start in STATE_NO_STATIC_DATA (2)
+            // and transition to STATE_INITIALIZED (1) only AFTER track.write() succeeds!
+            if (track.state == AudioTrack.STATE_UNINITIALIZED) {
+                Log.e("PiperTTS", "AudioTrack failed to initialize! bufBytes=$bufBytes totalBytes=$totalBytes")
                 return@withContext PlaybackResult.Failed("track_uninitialized")
             }
 
@@ -341,28 +344,32 @@ class BluetoothAudioPlayer(context: Context) {
 
             if (useStatic) {
                 val written = track.write(padded, 0, padded.size)
-                if (written < padded.size) {
+                if (written <= 0 || track.state != AudioTrack.STATE_INITIALIZED) {
+                    Log.e("PiperTTS", "STATIC write failed: written=$written/${padded.size} state=${track.state}")
                     return@withContext PlaybackResult.Failed("short_static_write:$written/${padded.size}")
                 }
                 if (playbackGen.get() != myGen || !currentCoroutineContext().isActive) {
                     return@withContext PlaybackResult.Interrupted
                 }
+                val targetFrames = written
                 track.play()
                 val deadline = System.currentTimeMillis() + expectedMs + 650L
                 var reachedEnd = false
                 while (currentCoroutineContext().isActive && playbackGen.get() == myGen && System.currentTimeMillis() < deadline) {
                     val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
-                    if (head >= padded.size - 128) {
+                    if (head >= targetFrames - 128) {
                         reachedEnd = true
                         break
                     }
                     delay(25L)
                 }
-                return@withContext when {
+                val res = when {
                     !currentCoroutineContext().isActive || playbackGen.get() != myGen -> PlaybackResult.Interrupted
                     reachedEnd -> PlaybackResult.Completed
                     else -> PlaybackResult.TimedOut
                 }
+                Log.d("PiperTTS", "Playback finished: res=$res dur=${expectedMs}ms")
+                return@withContext res
             } else {
                 val prefillSamples = minOf(padded.size, bufBytes / 2)
                 var offset = 0
@@ -407,6 +414,7 @@ class BluetoothAudioPlayer(context: Context) {
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            Log.e("PiperTTS", "playPcm exception: ${t.message}", t)
             PlaybackResult.Failed(t.message ?: t.javaClass.simpleName)
         } finally {
             val t = track
