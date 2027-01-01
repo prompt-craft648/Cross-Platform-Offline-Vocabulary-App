@@ -26,20 +26,25 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.paging.LoadState
+import androidx.paging.PagingData
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
 import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
-import com.beizeng.wordapp.core.SrsEngine
-import com.beizeng.wordapp.core.WordbookParser
 import com.beizeng.wordapp.data.BuiltInBookPack
+import com.beizeng.wordapp.data.db.WordListItemRow
 import com.beizeng.wordapp.model.WordBook
 import com.beizeng.wordapp.model.WordCard
-import com.beizeng.wordapp.model.WordStatus
 import com.beizeng.wordapp.ui.MainUiState
 import com.beizeng.wordapp.ui.components.PhoneticPillsRow
 import com.beizeng.wordapp.ui.components.WordDetailsSection
 import com.beizeng.wordapp.ui.components.formatCardStatusLabel
 import com.beizeng.wordapp.ui.theme.WordAppTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -64,6 +69,11 @@ private enum class WordSort(val label: String) {
 fun BooksScreen(
     state: MainUiState,
     speechEngine: SpeechEngine,
+    pagingProvider: (bookId: String, filterKey: String, sortKey: String, query: String) -> Flow<PagingData<WordListItemRow>>,
+    onLoadWordDetail: suspend (String) -> WordCard?,
+    onLookupRelatedWord: suspend (String) -> WordCard?,
+    onGetFilteredWordIds: suspend (bookId: String, filterKey: String, sortKey: String, query: String) -> List<String>,
+    onGetFilteredWordsForRadio: suspend (bookId: String, filterKey: String, sortKey: String, query: String) -> List<WordCard>,
     onSelectBook: (String) -> Unit,
     onCreateBook: (String, String) -> Unit,
     onInstallBuiltInPack: (BuiltInBookPack) -> Unit,
@@ -81,6 +91,7 @@ fun BooksScreen(
     onOpenImport: () -> Unit,
     onOpenWalkmanWithWords: (String, List<WordCard>) -> Unit,
     onExportBookJson: suspend (String) -> String,
+    onExportBookCsv: suspend (bookId: String, hardOnly: Boolean) -> String,
     onShowToast: (String) -> Unit,
 ) {
     val palette = WordAppTheme.palette
@@ -90,13 +101,30 @@ fun BooksScreen(
     var showBookShelfSheet by remember { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(WordFilter.ALL) }
     var sort by remember { mutableStateOf(WordSort.CREATED) }
-    var expandedWordId by remember { mutableStateOf<String?>(null) }
 
-    var batchMode by remember(state.activeBook?.id) { mutableStateOf(false) }
-    // Automatically clear batch selection whenever book, filter, or search changes (P0-07C)!
-    var selectedIds by remember(state.activeBook?.id, filter, searchQuery) {
+    var expandedWordId by remember { mutableStateOf<String?>(null) }
+    var expandedDetail by remember { mutableStateOf<WordCard?>(null) }
+
+    val activeBookId = state.activeBook?.id
+    val activeBookName = state.activeBook?.name.orEmpty()
+    val activeBookTotal = state.activeBookSummary.totalCount
+
+    LaunchedEffect(searchQuery) {
+        delay(120L)
+        debouncedQuery = searchQuery
+    }
+
+    // Load full rich WordCard ONLY for the single expanded row (O(1), ZERO list-wide JSON parsing!)
+    LaunchedEffect(expandedWordId, state.globalStats) {
+        val id = expandedWordId
+        expandedDetail = if (id != null) onLoadWordDetail(id) else null
+    }
+
+    var batchMode by remember(activeBookId) { mutableStateOf(false) }
+    var selectedIds by remember(activeBookId, filter, debouncedQuery) {
         mutableStateOf<Set<String>>(emptySet())
     }
 
@@ -142,36 +170,18 @@ fun BooksScreen(
         }
     }
 
-    val filteredWords = remember(state.activeBookWords, searchQuery, filter, sort) {
-        val q = searchQuery.trim().lowercase()
-        val base = state.activeBookWords.filter { card ->
-            val matchFilter = when (filter) {
-                WordFilter.ALL -> true
-                WordFilter.NEW -> card.wordStatus == WordStatus.NEW
-                WordFilter.LEARNING -> card.wordStatus == WordStatus.LEARNING
-                WordFilter.REVIEW -> card.wordStatus == WordStatus.REVIEW
-                WordFilter.MASTERED -> card.wordStatus == WordStatus.MASTERED
-                WordFilter.HARD -> SrsEngine.isBookmarkedOrHard(card)
-            }
-            val matchQuery = q.isEmpty() ||
-                card.word.lowercase().contains(q) ||
-                card.meaning.lowercase().contains(q) ||
-                card.note.lowercase().contains(q)
-            matchFilter && matchQuery
-        }
-        when (sort) {
-            WordSort.CREATED -> base.sortedBy { it.createdAt }
-            WordSort.ALPHA -> base.sortedBy { it.word.lowercase() }
-            WordSort.INTERVAL -> base.sortedBy { it.intervalDays }
-            WordSort.LAPSES -> base.sortedByDescending { it.lapses }
+    // Room Paging 3 flow — effortlessly handles 30,000+ words with constant memory!
+    val pagingFlow = remember(activeBookId, filter, sort, debouncedQuery) {
+        if (activeBookId != null) {
+            pagingProvider(activeBookId, filter.name, sort.name, debouncedQuery)
+        } else {
+            emptyFlow()
         }
     }
-
-    val activeBookId = state.activeBook?.id
-    val activeBookName = state.activeBook?.name.orEmpty()
+    val pagingItems = pagingFlow.collectAsLazyPagingItems()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Ultra-compact Header: Book Switcher Sheet Trigger + Utility Icons
+        // Ultra-compact Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -198,7 +208,7 @@ fun BooksScreen(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
-                    text = "${state.activeBookWords.size}",
+                    text = "$activeBookTotal",
                     style = MaterialTheme.typography.labelLarge,
                     color = palette.learn,
                 )
@@ -219,8 +229,12 @@ fun BooksScreen(
                 }
                 IconButton(
                     onClick = {
-                        if (filteredWords.isEmpty()) onShowToast("当前列表为空")
-                        else onOpenWalkmanWithWords("$activeBookName (${filteredWords.size}词)", filteredWords)
+                        if (activeBookId == null) return@IconButton
+                        scope.launch {
+                            val list = onGetFilteredWordsForRadio(activeBookId, filter.name, sort.name, debouncedQuery)
+                            if (list.isEmpty()) onShowToast("当前列表为空")
+                            else onOpenWalkmanWithWords("$activeBookName (${list.size}词)", list)
+                        }
                     },
                     modifier = Modifier.size(38.dp),
                 ) {
@@ -297,7 +311,7 @@ fun BooksScreen(
             }
         }
 
-        // Single Compact Filter Strip
+        // Compact Filter Strip
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -320,7 +334,7 @@ fun BooksScreen(
             }
         }
 
-        // Batch Actions Strip (only when batch mode is toggled)
+        // Batch Actions Strip
         AnimatedVisibility(visible = batchMode) {
             Surface(
                 color = palette.learnSoft,
@@ -332,16 +346,22 @@ fun BooksScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "已选 ${selectedIds.size}/${filteredWords.size}",
+                        text = "已选 ${selectedIds.size} 词",
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.learn,
                         fontWeight = FontWeight.Bold,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         TextButton(onClick = {
-                            selectedIds = if (selectedIds.size == filteredWords.size) emptySet()
-                            else filteredWords.map { it.id }.toSet()
-                        }) { Text(if (selectedIds.size == filteredWords.size && filteredWords.isNotEmpty()) "全不选" else "全选") }
+                            if (activeBookId == null) return@TextButton
+                            if (selectedIds.isNotEmpty()) {
+                                selectedIds = emptySet()
+                            } else {
+                                scope.launch {
+                                    selectedIds = onGetFilteredWordIds(activeBookId, filter.name, sort.name, debouncedQuery).toSet()
+                                }
+                            }
+                        }) { Text(if (selectedIds.isNotEmpty()) "清空" else "全选筛选") }
 
                         if (selectedIds.isNotEmpty() && activeBookId != null) {
                             val ids = selectedIds.toList()
@@ -357,13 +377,13 @@ fun BooksScreen(
             }
         }
 
-        // Word List
+        // Paged Word List (zero JSON decode on scroll!)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (filteredWords.isEmpty()) {
+            if (pagingItems.loadState.refresh is LoadState.NotLoading && pagingItems.itemCount == 0) {
                 item {
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
@@ -373,9 +393,15 @@ fun BooksScreen(
                     }
                 }
             } else {
-                items(filteredWords, key = { it.id }) { card ->
-                    val isExpanded = expandedWordId == card.id
-                    val isChecked = card.id in selectedIds
+                items(
+                    count = pagingItems.itemCount,
+                    key = pagingItems.itemKey { it.id },
+                ) { index ->
+                    val row = pagingItems[index] ?: return@items
+                    val isExpanded = expandedWordId == row.id
+                    val isChecked = row.id in selectedIds
+                    val detailCard = if (isExpanded && expandedDetail?.id == row.id) expandedDetail else null
+
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (isChecked) palette.learnSoft else palette.surface,
@@ -383,9 +409,9 @@ fun BooksScreen(
                             .fillMaxWidth()
                             .clickable {
                                 if (batchMode) {
-                                    selectedIds = if (isChecked) selectedIds - card.id else selectedIds + card.id
+                                    selectedIds = if (isChecked) selectedIds - row.id else selectedIds + row.id
                                 } else {
-                                    expandedWordId = if (isExpanded) null else card.id
+                                    expandedWordId = if (isExpanded) null else row.id
                                 }
                             },
                     ) {
@@ -406,21 +432,20 @@ fun BooksScreen(
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
-                                            text = card.word,
+                                            text = row.word,
                                             style = MaterialTheme.typography.titleMedium,
                                             fontFamily = FontFamily.Serif,
                                             color = palette.text,
                                         )
-                                        val firstIpa = card.effectivePronunciations().firstOrNull()?.displayIpa(state.settings.speechLang).orEmpty()
-                                        if (firstIpa.isNotBlank()) {
-                                            Text(firstIpa, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1)
+                                        if (row.phonetic.isNotBlank()) {
+                                            Text(row.phonetic, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1)
                                         }
-                                        if (card.starred) {
+                                        if (row.starred) {
                                             Icon(Icons.Rounded.Star, contentDescription = null, tint = palette.warn, modifier = Modifier.size(13.dp))
                                         }
                                     }
                                     Text(
-                                        text = card.meaning,
+                                        text = row.meaning,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.muted,
                                         maxLines = if (isExpanded) 5 else 1,
@@ -430,11 +455,14 @@ fun BooksScreen(
 
                                 IconButton(
                                     onClick = {
-                                        speechEngine.speakPronunciation(
-                                            word = card.word,
-                                            pron = card.effectivePronunciations().firstOrNull(),
-                                            owner = AudioOwner.PREVIEW,
-                                        )
+                                        scope.launch {
+                                            val full = onLoadWordDetail(row.id)
+                                            speechEngine.speakPronunciation(
+                                                word = row.word,
+                                                pron = full?.effectivePronunciations()?.firstOrNull(),
+                                                owner = AudioOwner.PREVIEW,
+                                            )
+                                        }
                                     },
                                     modifier = Modifier.size(34.dp),
                                 ) {
@@ -444,38 +472,56 @@ fun BooksScreen(
 
                             if (isExpanded && !batchMode) {
                                 HorizontalDivider(thickness = 0.5.dp, color = palette.border)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(formatCardStatusLabel(card), style = MaterialTheme.typography.labelSmall, color = palette.review)
-                                    Row {
-                                        TextButton(onClick = { onToggleStar(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                            Text(if (card.starred) "取消收藏" else "标难词")
-                                        }
-                                        TextButton(onClick = { onOpenEditWord(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                            Text("编辑")
-                                        }
-                                        TextButton(onClick = { onDeleteWord(card.id) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                            Text("删除", color = palette.danger)
+                                if (detailCard == null) {
+                                    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(formatCardStatusLabel(detailCard), style = MaterialTheme.typography.labelSmall, color = palette.review)
+                                        Row {
+                                            TextButton(
+                                                onClick = {
+                                                    onToggleStar(detailCard)
+                                                    expandedDetail = detailCard.copy(starred = !detailCard.starred)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                            ) {
+                                                Text(if (detailCard.starred) "取消收藏" else "标难词")
+                                            }
+                                            TextButton(onClick = { onOpenEditWord(detailCard) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                                Text("编辑")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    onDeleteWord(detailCard.id)
+                                                    expandedWordId = null
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                            ) {
+                                                Text("删除", color = palette.danger)
+                                            }
                                         }
                                     }
+                                    PhoneticPillsRow(
+                                        card = detailCard,
+                                        speechEngine = speechEngine,
+                                        speechLang = state.settings.speechLang,
+                                        centered = false,
+                                        audioOwner = AudioOwner.PREVIEW,
+                                    )
+                                    WordDetailsSection(
+                                        card = detailCard,
+                                        settings = state.settings,
+                                        speechEngine = speechEngine,
+                                        onLookupRelatedWord = onLookupRelatedWord,
+                                        compact = true,
+                                    )
                                 }
-                                PhoneticPillsRow(
-                                    card = card,
-                                    speechEngine = speechEngine,
-                                    speechLang = state.settings.speechLang,
-                                    centered = false,
-                                    audioOwner = AudioOwner.PREVIEW,
-                                )
-                                WordDetailsSection(
-                                    card = card,
-                                    settings = state.settings,
-                                    speechEngine = speechEngine,
-                                    allWords = state.words,
-                                    compact = true,
-                                )
                             }
                         }
                     }
@@ -484,7 +530,7 @@ fun BooksScreen(
         }
     }
 
-    // Book Switcher + Built-in Packs ModalBottomSheet
+    // Book Switcher + Built-in Packs ModalBottomSheet (powered by O(1) SQL BookWordSummary!)
     if (showBookShelfSheet) {
         ModalBottomSheet(
             onDismissRequest = { showBookShelfSheet = false },
@@ -516,11 +562,12 @@ fun BooksScreen(
                 }
 
                 state.books.forEach { book ->
-                    val bWords = state.words.filter { it.bookId == book.id }
+                    val sum = state.bookSummaries[book.id]
+                    val totalInt = sum?.totalCount ?: 0
                     val isSelected = book.id == state.activeBook?.id
-                    val total = bWords.size.coerceAtLeast(1).toFloat()
-                    val mCnt = bWords.count { it.wordStatus == WordStatus.MASTERED }
-                    val rCnt = bWords.count { it.wordStatus == WordStatus.REVIEW || it.wordStatus == WordStatus.LEARNING }
+                    val total = totalInt.coerceAtLeast(1).toFloat()
+                    val mCnt = sum?.masteredCount ?: 0
+                    val rCnt = (sum?.reviewCount ?: 0) + (sum?.learningCount ?: 0)
                     var menuOpen by remember { mutableStateOf(false) }
 
                     Surface(
@@ -546,7 +593,7 @@ fun BooksScreen(
                                         color = if (isSelected) palette.learn else palette.text,
                                     )
                                     Text(
-                                        text = "共 ${bWords.size} 词 · 掌握 $mCnt · 在学 $rCnt",
+                                        text = "共 $totalInt 词 · 掌握 $mCnt · 在学 $rCnt",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.muted,
                                     )
@@ -562,10 +609,12 @@ fun BooksScreen(
                                             onClick = {
                                                 menuOpen = false
                                                 scope.launch {
-                                                    pendingExportText = withContext(Dispatchers.Default) {
-                                                        WordbookParser.exportWordsToCsv(bWords, state.settings.speechLang)
+                                                    val csv = onExportBookCsv(book.id, false)
+                                                    if (csv.isBlank()) onShowToast("该词书为空")
+                                                    else {
+                                                        pendingExportText = csv
+                                                        exportCsvLauncher.launch("${book.name}.csv")
                                                     }
-                                                    exportCsvLauncher.launch("${book.name}.csv")
                                                 }
                                             },
                                         )
@@ -583,13 +632,11 @@ fun BooksScreen(
                                             text = { Text("导出难词 CSV") },
                                             onClick = {
                                                 menuOpen = false
-                                                val hards = bWords.filter { SrsEngine.isBookmarkedOrHard(it) }
-                                                if (hards.isEmpty()) onShowToast("该词书暂无难词或收藏")
-                                                else {
-                                                    scope.launch {
-                                                        pendingExportText = withContext(Dispatchers.Default) {
-                                                            WordbookParser.exportWordsToCsv(hards, state.settings.speechLang)
-                                                        }
+                                                scope.launch {
+                                                    val csv = onExportBookCsv(book.id, true)
+                                                    if (csv.isBlank()) onShowToast("该词书暂无难词或收藏")
+                                                    else {
+                                                        pendingExportText = csv
                                                         exportCsvLauncher.launch("${book.name}-难词.csv")
                                                     }
                                                 }
@@ -697,7 +744,6 @@ fun BooksScreen(
         )
     }
 
-    // Explicit secondary confirmation before bulk destructive ops (P0-07C)
     if (confirmBulkDelete && activeBookId != null) {
         val count = selectedIds.size
         AlertDialog(

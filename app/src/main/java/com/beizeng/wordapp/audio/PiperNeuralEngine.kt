@@ -13,8 +13,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileInputStream
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -112,40 +114,50 @@ class PiperNeuralEngine(private val context: Context) {
                 return false
             }
 
-            val ttsDir = File(context.filesDir, "tts").apply { mkdirs() }
-            val localModel = File(ttsDir, LOCAL_MODEL_NAME)
-            val versionStamp = File(ttsDir, "$LOCAL_MODEL_NAME.ver")
-
-            val expectedSize = runCatching {
-                context.assets.openFd(ASSET_MODEL).use { it.length }
-            }.getOrDefault(-1L)
-
-            val stampMatches = versionStamp.exists() && versionStamp.readText().trim() == "$MODEL_CACHE_VERSION:$expectedSize"
-            val needsCopy = !localModel.exists() || !stampMatches || (expectedSize > 0 && localModel.length() != expectedSize)
-
-            if (needsCopy) {
-                val tmp = File(ttsDir, "$LOCAL_MODEL_NAME.tmp")
-                context.assets.open(ASSET_MODEL).use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
-                }
-                if (localModel.exists() && !localModel.delete()) {
-                    Log.w("PiperTTS", "Could not delete stale model before atomic replace")
-                }
-                if (!tmp.renameTo(localModel)) {
-                    // Fallback copy if atomic rename fails across mount boundary
-                    tmp.copyTo(localModel, overwrite = true)
-                    tmp.delete()
-                }
-                runCatching { versionStamp.writeText("$MODEL_CACHE_VERSION:$expectedSize") }
-            }
-
             val ortEnv = OrtEnvironment.getEnvironment()
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(threads)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
-            val ortSession = ortEnv.createSession(localModel.absolutePath, opts)
+
+            // P1-13: Zero-copy AssetFileDescriptor mmap directly from uncompressed APK asset!
+            // Eliminates 60MB duplicate copy into filesDir and speeds up cold start.
+            val ttsDir = File(context.filesDir, "tts")
+            val localModel = File(ttsDir, LOCAL_MODEL_NAME)
+            val versionStamp = File(ttsDir, "$LOCAL_MODEL_NAME.ver")
+
+            val ortSession = tryCreateSessionFromAssetMmap(ortEnv, opts)?.also {
+                // Reclaim any legacy 60MB duplicate model file from older versions!
+                runCatching {
+                    if (localModel.exists()) localModel.delete()
+                    if (versionStamp.exists()) versionStamp.delete()
+                }
+                Log.i("PiperTTS", "Loaded Piper ONNX model via zero-copy Asset mmap (saved 60MB storage)")
+            } ?: run {
+                // Graceful fallback if APK repackaging compressed the asset
+                ttsDir.mkdirs()
+                val expectedSize = runCatching {
+                    context.assets.openFd(ASSET_MODEL).use { it.length }
+                }.getOrDefault(-1L)
+                val stampMatches = versionStamp.exists() && versionStamp.readText().trim() == "$MODEL_CACHE_VERSION:$expectedSize"
+                val needsCopy = !localModel.exists() || !stampMatches || (expectedSize > 0 && localModel.length() != expectedSize)
+                if (needsCopy) {
+                    val tmp = File(ttsDir, "$LOCAL_MODEL_NAME.tmp")
+                    context.assets.open(ASSET_MODEL).use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                    }
+                    if (localModel.exists() && !localModel.delete()) {
+                        Log.w("PiperTTS", "Could not delete stale model before atomic replace")
+                    }
+                    if (!tmp.renameTo(localModel)) {
+                        tmp.copyTo(localModel, overwrite = true)
+                        tmp.delete()
+                    }
+                    runCatching { versionStamp.writeText("$MODEL_CACHE_VERSION:$expectedSize") }
+                }
+                ortEnv.createSession(localModel.absolutePath, opts)
+            }
 
             runCatching { session?.close() }
             env = ortEnv
@@ -157,6 +169,23 @@ class PiperNeuralEngine(private val context: Context) {
             lastError = t.message ?: t.javaClass.simpleName
             Log.e("PiperTTS", "Failed to initialize Piper ONNX engine", t)
             false
+        }
+    }
+
+    private fun tryCreateSessionFromAssetMmap(
+        ortEnv: OrtEnvironment,
+        opts: OrtSession.SessionOptions,
+    ): OrtSession? {
+        return try {
+            context.assets.openFd(ASSET_MODEL).use { afd ->
+                FileInputStream(afd.fileDescriptor).use { fis ->
+                    val mapped = fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.length)
+                    ortEnv.createSession(mapped, opts)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("PiperTTS", "Zero-copy Asset mmap unavailable, falling back to filesDir copy: ${t.message}")
+            null
         }
     }
 

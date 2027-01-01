@@ -99,7 +99,6 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Refresh todayKey & Bluetooth status whenever app resumes (e.g., across midnight)
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         vm.refreshToday()
     }
@@ -223,6 +222,14 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                     AppTab.LEARN -> LearnScreen(
                         state = state,
                         speechEngine = vm.speechEngine,
+                        onObserveDeckCards = vm::observeDeckCards,
+                        onLoadWordsByIds = vm::getWordsByIds,
+                        onLoadNewWords = vm::loadNewWordsForLearn,
+                        onLoadQuizChoices = vm::loadQuizChoices,
+                        onLookupRelatedWord = vm::findWordByExactText,
+                        onLoadPersistedSession = { vm.getStudySession("learn") },
+                        onSavePersistedSession = vm::saveStudySession,
+                        onClearPersistedSession = { vm.clearStudySession("learn") },
                         onChangeStudyMode = { mode -> vm.updateSettings { it.copy(studyMode = mode.id) } },
                         onToggleStar = vm::toggleStar,
                         onSaveNote = vm::updateNote,
@@ -242,6 +249,14 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         state = state,
                         initialHardOnly = reviewHardOnly,
                         speechEngine = vm.speechEngine,
+                        onObserveDeckCards = vm::observeDeckCards,
+                        onLoadWordsByIds = vm::getWordsByIds,
+                        onLoadDueWords = vm::loadDueWordsForReview,
+                        onLoadQuizChoices = vm::loadQuizChoices,
+                        onLookupRelatedWord = vm::findWordByExactText,
+                        onLoadPersistedSession = { vm.getStudySession("review") },
+                        onSavePersistedSession = vm::saveStudySession,
+                        onClearPersistedSession = { vm.clearStudySession("review") },
                         onChangeStudyMode = { mode -> vm.updateSettings { it.copy(studyMode = mode.id) } },
                         onToggleStar = vm::toggleStar,
                         onSaveNote = vm::updateNote,
@@ -256,6 +271,11 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                     AppTab.BOOKS -> BooksScreen(
                         state = state,
                         speechEngine = vm.speechEngine,
+                        pagingProvider = vm::bookWordsPagingFlow,
+                        onLoadWordDetail = vm::getWordById,
+                        onLookupRelatedWord = vm::findWordByExactText,
+                        onGetFilteredWordIds = vm::getFilteredBookWordIds,
+                        onGetFilteredWordsForRadio = vm::getFilteredBookWordsForRadio,
                         onSelectBook = vm::selectBook,
                         onCreateBook = vm::createBook,
                         onInstallBuiltInPack = vm::installBuiltInPack,
@@ -276,6 +296,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                             openWalkmanSafely()
                         },
                         onExportBookJson = vm::exportBookJson,
+                        onExportBookCsv = vm::exportBookCsv,
                         onShowToast = vm::showToast,
                     )
 
@@ -299,9 +320,10 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     if (showSearch) {
         QuickSearchDialog(
             books = state.books,
-            words = state.words,
             settings = state.settings,
             speechEngine = vm.speechEngine,
+            onSearch = vm::searchWords,
+            onLookupRelatedWord = vm::findWordByExactText,
             onScheduleReview = vm::scheduleForTodayReview,
             onDismiss = { showSearch = false },
         )
@@ -310,11 +332,9 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     if (showWalkman) {
         WalkmanSheet(
             books = state.books,
-            allWords = state.words,
-            activeBookWords = state.activeBookWords,
-            todayKey = state.todayKey,
             settings = state.settings,
             speechEngine = vm.speechEngine,
+            onLoadPlaylist = vm::loadWalkmanPlaylist,
             onDismiss = { showWalkman = false },
         )
     }
@@ -322,7 +342,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     if (showImport) {
         ImportDialog(
             books = state.books,
-            currentWordCount = state.words.size,
+            currentWordCount = state.totalWordCount,
             activeBookId = state.activeBook?.id,
             onInspectBackup = vm::inspectBackupJson,
             onImportWords = { targetBookId, newBookName, entries, overwrite, onDone ->
@@ -348,7 +368,6 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
             speechLang = state.settings.speechLang,
             onDismiss = { addingNewWord = false },
             onSave = { entry, _ ->
-                // entry.note is persisted directly by repository.addWord (P0-07B)
                 vm.addWord(activeBook.id, entry)
                 addingNewWord = false
             },
@@ -375,7 +394,6 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                     synonyms = entry.synonyms,
                     note = note,
                 )
-                // Preserves latest DB SRS fields atomically (P0-06)
                 vm.saveEditedWord(updated)
                 editingCard = null
             },

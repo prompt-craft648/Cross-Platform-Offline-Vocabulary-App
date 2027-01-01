@@ -29,6 +29,7 @@ import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.model.AppSettings
 import com.beizeng.wordapp.model.WordCard
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -171,7 +172,7 @@ fun WordDetailsSection(
     card: WordCard,
     settings: AppSettings,
     speechEngine: SpeechEngine,
-    allWords: List<WordCard> = emptyList(),
+    onLookupRelatedWord: (suspend (String) -> WordCard?)? = null,
     onSelectRelatedWord: ((WordCard) -> Unit)? = null,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
@@ -192,7 +193,6 @@ fun WordDetailsSection(
     }
 
     val examples = remember(card.id, card.examples, card.example) { card.effectiveExamples() }
-    val wordLookup = remember(allWords) { allWords.associateBy { it.word.lowercase() } }
     val hasExtraBlocks = card.wordForms.isNotEmpty() || card.collocations.isNotEmpty() ||
         card.derivatives.isNotEmpty() || card.synonyms.isNotEmpty()
 
@@ -380,11 +380,11 @@ fun WordDetailsSection(
                 }
 
                 if (card.derivatives.isNotEmpty()) {
-                    RelatedWordsBlock("派生", card.derivatives, wordLookup, speechEngine, onSelectRelatedWord)
+                    RelatedWordsBlock("派生", card.derivatives, speechEngine, onLookupRelatedWord, onSelectRelatedWord)
                 }
 
                 if (card.synonyms.isNotEmpty()) {
-                    RelatedWordsBlock("近义", card.synonyms, wordLookup, speechEngine, onSelectRelatedWord)
+                    RelatedWordsBlock("近义", card.synonyms, speechEngine, onLookupRelatedWord, onSelectRelatedWord)
                 }
             }
         }
@@ -396,11 +396,12 @@ fun WordDetailsSection(
 private fun RelatedWordsBlock(
     title: String,
     items: List<com.beizeng.wordapp.model.RelatedWordEntry>,
-    wordLookup: Map<String, WordCard>,
     speechEngine: SpeechEngine,
+    onLookupRelatedWord: (suspend (String) -> WordCard?)?,
     onSelectRelatedWord: ((WordCard) -> Unit)?,
 ) {
     val palette = WordAppTheme.palette
+    val scope = rememberCoroutineScope()
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(title, style = MaterialTheme.typography.labelMedium, color = palette.muted)
         FlowRow(
@@ -408,13 +409,18 @@ private fun RelatedWordsBlock(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             items.forEach { rel ->
-                val linked = wordLookup[rel.word.lowercase()]
                 Surface(
                     shape = RoundedCornerShape(9.dp),
-                    color = if (linked != null) palette.reviewSoft else palette.surfaceSubtle,
+                    color = palette.surfaceSubtle,
                     modifier = Modifier.clickable {
-                        speechEngine.speakPronunciation(rel.word, null)
-                        if (linked != null) onSelectRelatedWord?.invoke(linked)
+                        speechEngine.speakPronunciation(rel.word, null, owner = AudioOwner.PREVIEW)
+                        if (onLookupRelatedWord != null && onSelectRelatedWord != null) {
+                            scope.launch {
+                                onLookupRelatedWord(rel.word)?.let { found ->
+                                    onSelectRelatedWord(found)
+                                }
+                            }
+                        }
                     },
                 ) {
                     Row(
@@ -426,7 +432,7 @@ private fun RelatedWordsBlock(
                             text = rel.word,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (linked != null) palette.review else palette.text,
+                            color = palette.text,
                         )
                         if (rel.meaning.isNotBlank()) {
                             Text(rel.meaning, style = MaterialTheme.typography.labelSmall, color = palette.muted)

@@ -19,7 +19,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.beizeng.wordapp.core.SrsEngine
-import com.beizeng.wordapp.model.WordStatus
 import com.beizeng.wordapp.ui.MainUiState
 import com.beizeng.wordapp.ui.components.ProgressRing
 import com.beizeng.wordapp.ui.theme.WordAppTheme
@@ -46,7 +45,7 @@ fun DashboardScreen(
 ) {
     val palette = WordAppTheme.palette
     val todayLog = state.todayLog
-    val activeWords = state.activeBookWords
+    val activeSummary = state.activeBookSummary
     var bookMenuExpanded by remember { mutableStateOf(false) }
     var insightTab by remember { mutableStateOf(InsightTab.FORECAST) }
 
@@ -64,21 +63,19 @@ fun DashboardScreen(
     val totalStudySec = remember(state.dailyLogs) {
         SrsEngine.computeTotalStudySeconds(state.dailyLogs)
     }
-    val forecast = remember(state.words, state.todayKey) {
-        SrsEngine.computeReviewForecast(state.words, state.todayKey, 7)
-    }
+    val forecast = state.forecast
     val accuracy = remember(state.dailyLogs, state.todayKey) {
         SrsEngine.computeReviewAccuracy(state.dailyLogs, state.todayKey, 7)
     }
     val heatmap = remember(state.dailyLogs, state.todayKey) {
         SrsEngine.computeActivityHeatmap(state.dailyLogs, state.todayKey, 30)
     }
-    val achievements = remember(state.words, state.dailyLogs, state.books, state.todayKey) {
-        SrsEngine.computeAchievements(state.words, state.dailyLogs, state.books, state.todayKey)
+    val achievements = remember(state.globalStats, state.dailyLogs, state.books.size, state.todayKey) {
+        SrsEngine.computeAchievementsFromStats(state.globalStats, state.dailyLogs, state.books.size, state.todayKey)
     }
     var selectedHeatIdx by remember { mutableStateOf(heatmap.lastIndex.coerceAtLeast(0)) }
 
-    val masteredTotal = state.words.count { it.wordStatus == WordStatus.MASTERED }
+    val masteredTotal = state.globalStats.masteredCount
     val finishDays = remember(state.unseenActiveCount, state.settings.dailyNewLimit) {
         SrsEngine.computeEstimatedFinishDays(state.unseenActiveCount, state.settings.dailyNewLimit)
     }
@@ -120,7 +117,6 @@ fun DashboardScreen(
                         }
                     }
 
-                    // Subtle inline book switcher dropdown
                     Box {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -128,7 +124,7 @@ fun DashboardScreen(
                             modifier = Modifier.clickable { if (state.books.isNotEmpty()) bookMenuExpanded = true },
                         ) {
                             Text(
-                                text = state.activeBook?.let { "${it.name} · ${activeWords.size}词" } ?: "尚未选择词书",
+                                text = state.activeBook?.let { "${it.name} · ${activeSummary.totalCount}词" } ?: "尚未选择词书",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.muted,
                                 maxLines = 1,
@@ -143,7 +139,7 @@ fun DashboardScreen(
                         }
                         DropdownMenu(expanded = bookMenuExpanded, onDismissRequest = { bookMenuExpanded = false }) {
                             state.books.forEach { b ->
-                                val cnt = state.words.count { it.bookId == b.id }
+                                val cnt = state.bookSummaries[b.id]?.totalCount ?: 0
                                 val sel = b.id == state.activeBook?.id
                                 DropdownMenuItem(
                                     text = {
@@ -198,12 +194,22 @@ fun DashboardScreen(
             }
         }
 
-        // Side-by-Side Twin Core Module Cards (Clean, Breathable, Strictly Separated!)
+        // Side-by-Side Twin Core Module Cards with seamless continuation indicators (P1-01)
         item {
             val learnTarget = max(1, state.settings.dailyNewLimit)
             val learnProg = (todayLog.newLearned.toFloat() / learnTarget).coerceIn(0f, 1f)
             val reviewDenom = max(1, todayLog.reviewed + state.dueAllCount)
             val reviewProg = if (state.dueAllCount == 0 && todayLog.reviewed > 0) 1f else (todayLog.reviewed.toFloat() / reviewDenom).coerceIn(0f, 1f)
+
+            val learnBtnText = if (state.activeLearnRemainingCount > 0) {
+                "继续学词 (${state.activeLearnRemainingCount})"
+            } else "开始学词"
+
+            val reviewBtnText = when {
+                state.activeReviewRemainingCount > 0 -> "继续复习 (${state.activeReviewRemainingCount})"
+                state.dueAllCount > 0 -> "立即复习"
+                else -> "查看复习"
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -255,7 +261,7 @@ fun DashboardScreen(
                             contentPadding = PaddingValues(vertical = 8.dp),
                             modifier = Modifier.fillMaxWidth().height(38.dp),
                         ) {
-                            Text("开始学词", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                            Text(learnBtnText, style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
                         }
                     }
                 }
@@ -305,14 +311,14 @@ fun DashboardScreen(
                             contentPadding = PaddingValues(vertical = 8.dp),
                             modifier = Modifier.fillMaxWidth().height(38.dp),
                         ) {
-                            Text(if (state.dueAllCount > 0) "立即复习" else "查看复习", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                            Text(reviewBtnText, style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
                         }
                     }
                 }
             }
         }
 
-        // Single Clean Metric Strip (replaces 5 separate stacked tiles!)
+        // Single Clean Metric Strip
         item {
             val mins = totalStudySec / 60
             val durationStr = if (mins >= 60) "${mins / 60}h${mins % 60}m" else "${mins}m"
@@ -339,15 +345,15 @@ fun DashboardScreen(
             }
         }
 
-        // Book Mastery Hairline Card
-        if (activeWords.isNotEmpty()) {
+        // Book Mastery Hairline Card (O(1) SQL aggregate!)
+        if (activeSummary.totalCount > 0) {
             item {
-                val total = activeWords.size.toFloat()
-                val mCount = activeWords.count { it.wordStatus == WordStatus.MASTERED }
-                val rCount = activeWords.count { it.wordStatus == WordStatus.REVIEW }
-                val lCount = activeWords.count { it.wordStatus == WordStatus.LEARNING }
-                val nCount = activeWords.count { it.wordStatus == WordStatus.NEW }
-                val pct = ((mCount + rCount + lCount) * 100 / activeWords.size)
+                val total = activeSummary.totalCount.toFloat()
+                val mCount = activeSummary.masteredCount
+                val rCount = activeSummary.reviewCount
+                val lCount = activeSummary.learningCount
+                val nCount = activeSummary.newCount
+                val pct = ((mCount + rCount + lCount) * 100 / activeSummary.totalCount)
 
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -390,7 +396,6 @@ fun DashboardScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    // Sleek pill tab bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

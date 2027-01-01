@@ -1,7 +1,12 @@
 package com.beizeng.wordapp.core
 
 import com.beizeng.wordapp.model.*
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.*
+import java.io.BufferedInputStream
+import java.io.BufferedReader
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.nio.charset.Charset
 
 data class ParseResult(
@@ -94,6 +99,139 @@ object WordbookParser {
         }
     }
 
+    /**
+     * Detect UTF-8 vs GB18030 on a small sample prefix (max 32 KB) so 10MB+ files can be
+     * streamed directly through BufferedReader without loading the entire file into RAM (P1-11).
+     */
+    fun detectCharset(sampleBytes: ByteArray): Charset {
+        val utf8 = sampleBytes.toString(Charsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return Charsets.UTF_8
+        return runCatching { Charset.forName("GB18030") }.getOrDefault(Charsets.UTF_8)
+    }
+
+    /**
+     * Stream-parse CSV/TSV/TXT/JSON directly from an InputStream:
+     * - Handles RFC-4180 multi-line quoted CSV cells ("line1\nline2")
+     * - Uses streaming Json.decodeToSequence for top-level JSON arrays (`[...]`) to keep heap flat on 10MB+ files!
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    fun parseStream(inputStream: InputStream, fileName: String? = null): ParseResult {
+        val buffered = BufferedInputStream(inputStream, 64 * 1024)
+        buffered.mark(32 * 1024)
+        val probe = ByteArray(32 * 1024)
+        val readLen = buffered.read(probe).coerceAtLeast(0)
+        buffered.reset()
+        if (readLen == 0) return ParseResult(emptyList(), 0, "delimited")
+
+        val sampleSlice = probe.copyOf(readLen)
+        val charset = detectCharset(sampleSlice)
+        val headText = String(sampleSlice, charset).removePrefix("\uFEFF").trimStart()
+
+        val looksJson = fileName?.lowercase()?.endsWith(".json") == true ||
+            headText.startsWith("[") || headText.startsWith("{")
+        if (looksJson) {
+            if (headText.startsWith("[")) {
+                // Streaming JSON array decode — never builds a giant single String or full JsonArray tree!
+                val entries = mutableListOf<ParsedWordEntry>()
+                var skipped = 0
+                return try {
+                    // Skip UTF-8 BOM if present
+                    buffered.mark(4)
+                    val b0 = buffered.read(); val b1 = buffered.read(); val b2 = buffered.read()
+                    if (!(b0 == 0xEF && b1 == 0xBB && b2 == 0xBF)) {
+                        buffered.reset()
+                    }
+                    json.decodeToSequence<JsonElement>(buffered, DecodeSequenceMode.ARRAY_WRAPPED).forEach { elem ->
+                        val parsed = parseJsonElementToEntry(elem)
+                        if (parsed != null) entries += parsed else skipped++
+                    }
+                    ParseResult(entries, skipped, "json")
+                } catch (_: Exception) {
+                    ParseResult(entries, skipped, "json")
+                }
+            }
+            val fullText = BufferedReader(InputStreamReader(buffered, charset)).use { it.readText() }
+            return parseJson(fullText.removePrefix("\uFEFF").trim())
+        }
+
+        // Streaming RFC-4180 delimited parser (supports multi-line quoted CSV records!)
+        return BufferedReader(InputStreamReader(buffered, charset), 64 * 1024).use { reader ->
+            val previewLines = mutableListOf<String>()
+            val allLines = mutableListOf<String>()
+            var firstLine = true
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                val cleaned = if (firstLine) rawLine.removePrefix("\uFEFF") else rawLine
+                firstLine = false
+                allLines += cleaned
+                val t = cleaned.trim()
+                if (previewLines.size < 15 && t.isNotEmpty() && !t.startsWith("#") && !t.startsWith("//")) {
+                    previewLines += t
+                }
+            }
+            if (previewLines.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
+            val delimiter = detectDelimiter(previewLines)
+            val rows = if (delimiter == "comma") {
+                parseMultiLineCsvRecords(allLines)
+            } else {
+                allLines.map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
+                    .map { splitLine(it, delimiter) }
+            }
+            parseRowsToResult(rows, delimiter)
+        }
+    }
+
+    /**
+     * RFC-4180 state machine supporting embedded newlines inside quoted CSV fields.
+     */
+    internal fun parseMultiLineCsvRecords(lines: List<String>): List<List<String>> {
+        val records = mutableListOf<List<String>>()
+        val currentRow = mutableListOf<String>()
+        val cell = StringBuilder()
+        var inQuotes = false
+
+        for (rawLine in lines) {
+            if (!inQuotes) {
+                val t = rawLine.trim()
+                if (t.isEmpty() || t.startsWith("#") || t.startsWith("//")) continue
+            } else {
+                cell.append('\n')
+            }
+            var i = 0
+            while (i < rawLine.length) {
+                val ch = rawLine[i]
+                if (ch == '"') {
+                    if (inQuotes && i + 1 < rawLine.length && rawLine[i + 1] == '"') {
+                        cell.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                } else if (ch == ',' && !inQuotes) {
+                    currentRow += cell.toString().trim()
+                    cell.clear()
+                } else {
+                    cell.append(ch)
+                }
+                i++
+            }
+            if (!inQuotes) {
+                currentRow += cell.toString().trim()
+                cell.clear()
+                if (currentRow.any { it.isNotEmpty() }) {
+                    records += currentRow.toList()
+                }
+                currentRow.clear()
+            }
+        }
+        if (currentRow.isNotEmpty() || cell.isNotEmpty()) {
+            currentRow += cell.toString().trim()
+            if (currentRow.any { it.isNotEmpty() }) records += currentRow.toList()
+        }
+        return records
+    }
+
     fun parseContent(raw: String, fileName: String? = null): ParseResult {
         val text = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace("\r", "\n").trim()
         if (text.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
@@ -104,13 +242,23 @@ object WordbookParser {
             return parseJson(text)
         }
 
-        val lines = text.lines()
+        val rawLines = text.lines()
+        val sampleLines = rawLines
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
-        if (lines.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
+        if (sampleLines.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
 
-        val delimiter = detectDelimiter(lines)
-        val rows = lines.map { splitLine(it, delimiter) }
+        val delimiter = detectDelimiter(sampleLines)
+        val rows = if (delimiter == "comma") {
+            parseMultiLineCsvRecords(rawLines)
+        } else {
+            sampleLines.map { splitLine(it, delimiter) }
+        }
+        return parseRowsToResult(rows, delimiter)
+    }
+
+    private fun parseRowsToResult(rows: List<List<String>>, delimiter: String): ParseResult {
+        if (rows.isEmpty()) return ParseResult(emptyList(), 0, "delimited", delimiter)
         val firstRow = rows.first()
         val hasHeader = firstRow.any { cell ->
             val c = cell.lowercase().trim()
@@ -253,102 +401,102 @@ object WordbookParser {
             val entries = mutableListOf<ParsedWordEntry>()
             var skipped = 0
             for (elem in arr) {
-                val obj = elem as? JsonObject
-                if (obj == null) {
-                    skipped++
-                    continue
-                }
-                val word = obj.str("word", "headWord", "term", "english").trim()
-                val meaning = obj.str("meaning", "translation", "zh", "cn", "definition").trim()
-                if (word.isEmpty() || meaning.isEmpty()) {
-                    skipped++
-                    continue
-                }
-                val prons = mutableListOf<PronunciationEntry>()
-                (obj["pronunciations"] as? JsonArray)?.forEach { pEl ->
-                    val po = pEl as? JsonObject ?: return@forEach
-                    val ph = po.str("phonetic", "ipa", "phoneticUS", "phoneticUK").trim()
-                    if (ph.isNotEmpty()) {
-                        prons += PronunciationEntry(
-                            pos = po.str("pos").trim().ifEmpty { null },
-                            phonetic = ph,
-                            phoneticUS = po.str("phoneticUS", "usphone").trim().ifEmpty { null },
-                            phoneticUK = po.str("phoneticUK", "ukphone").trim().ifEmpty { null },
-                        )
-                    }
-                }
-                if (prons.isEmpty()) {
-                    val us = obj.str("usphone", "phoneticUS").trim()
-                    val uk = obj.str("ukphone", "phoneticUK").trim()
-                    val p = obj.str("phonetic", "ipa").trim()
-                    if (us.isNotEmpty() || uk.isNotEmpty()) {
-                        prons += PronunciationEntry(
-                            phonetic = us.ifEmpty { uk },
-                            phoneticUS = us.ifEmpty { null },
-                            phoneticUK = uk.ifEmpty { null },
-                        )
-                    } else if (p.isNotEmpty()) {
-                        prons += parsePronunciationsString(p)
-                    }
-                }
-
-                val examples = mutableListOf<ExampleSentence>()
-                (obj["examples"] as? JsonArray)?.forEach { exEl ->
-                    val eo = exEl as? JsonObject ?: return@forEach
-                    val en = eo.str("en", "sentence").trim()
-                    val zh = eo.str("zh", "cn", "translation").trim()
-                    if (en.isNotEmpty()) examples += ExampleSentence(en, zh)
-                }
-                if (examples.isEmpty()) {
-                    val en = obj.str("example", "sentence").trim()
-                    val zh = obj.str("exampleZh", "sentenceZh").trim()
-                    if (en.isNotEmpty()) examples += ExampleSentence(en, zh)
-                }
-
-                val wordForms = (obj["wordForms"] as? JsonArray)?.mapNotNull { el ->
-                    val fo = el as? JsonObject ?: return@mapNotNull null
-                    val label = fo.str("label").trim()
-                    val form = fo.str("form").trim()
-                    if (form.isNotEmpty()) WordFormEntry(label.ifEmpty { "变形" }, form) else null
-                } ?: emptyList()
-
-                val collocations = (obj["collocations"] as? JsonArray)?.mapNotNull { el ->
-                    val co = el as? JsonObject ?: return@mapNotNull null
-                    val phrase = co.str("phrase").trim()
-                    val m = co.str("meaning").trim()
-                    if (phrase.isNotEmpty()) CollocationEntry(phrase, m) else null
-                } ?: emptyList()
-
-                val derivatives = (obj["derivatives"] as? JsonArray)?.mapNotNull { el ->
-                    val ro = el as? JsonObject ?: return@mapNotNull null
-                    val rw = ro.str("word").trim()
-                    if (rw.isNotEmpty()) RelatedWordEntry(rw, ro.str("pos").trim().ifEmpty { null }, ro.str("meaning").trim()) else null
-                } ?: emptyList()
-
-                val synonyms = (obj["synonyms"] as? JsonArray)?.mapNotNull { el ->
-                    val ro = el as? JsonObject ?: return@mapNotNull null
-                    val rw = ro.str("word").trim()
-                    if (rw.isNotEmpty()) RelatedWordEntry(rw, ro.str("pos").trim().ifEmpty { null }, ro.str("meaning").trim()) else null
-                } ?: emptyList()
-
-                entries += ParsedWordEntry(
-                    word = word,
-                    phonetic = prons.firstOrNull()?.phonetic.orEmpty(),
-                    meaning = meaning,
-                    example = examples.firstOrNull()?.en.orEmpty(),
-                    pronunciations = prons,
-                    englishMeaning = obj.str("englishMeaning", "enDef").trim(),
-                    examples = examples,
-                    wordForms = wordForms,
-                    collocations = collocations,
-                    derivatives = derivatives,
-                    synonyms = synonyms,
-                )
+                val parsed = parseJsonElementToEntry(elem)
+                if (parsed != null) entries += parsed else skipped++
             }
             ParseResult(entries, skipped, "json")
         } catch (_: Exception) {
             ParseResult(emptyList(), 0, "json")
         }
+    }
+
+    private fun parseJsonElementToEntry(elem: JsonElement): ParsedWordEntry? {
+        val obj = elem as? JsonObject ?: return null
+        val word = obj.str("word", "headWord", "term", "english").trim()
+        val meaning = obj.str("meaning", "translation", "zh", "cn", "definition").trim()
+        if (word.isEmpty() || meaning.isEmpty()) return null
+
+        val prons = mutableListOf<PronunciationEntry>()
+        (obj["pronunciations"] as? JsonArray)?.forEach { pEl ->
+            val po = pEl as? JsonObject ?: return@forEach
+            val ph = po.str("phonetic", "ipa", "phoneticUS", "phoneticUK").trim()
+            if (ph.isNotEmpty()) {
+                prons += PronunciationEntry(
+                    pos = po.str("pos").trim().ifEmpty { null },
+                    phonetic = ph,
+                    phoneticUS = po.str("phoneticUS", "usphone").trim().ifEmpty { null },
+                    phoneticUK = po.str("phoneticUK", "ukphone").trim().ifEmpty { null },
+                )
+            }
+        }
+        if (prons.isEmpty()) {
+            val us = obj.str("usphone", "phoneticUS").trim()
+            val uk = obj.str("ukphone", "phoneticUK").trim()
+            val p = obj.str("phonetic", "ipa").trim()
+            if (us.isNotEmpty() || uk.isNotEmpty()) {
+                prons += PronunciationEntry(
+                    phonetic = us.ifEmpty { uk },
+                    phoneticUS = us.ifEmpty { null },
+                    phoneticUK = uk.ifEmpty { null },
+                )
+            } else if (p.isNotEmpty()) {
+                prons += parsePronunciationsString(p)
+            }
+        }
+
+        val examples = mutableListOf<ExampleSentence>()
+        (obj["examples"] as? JsonArray)?.forEach { exEl ->
+            val eo = exEl as? JsonObject ?: return@forEach
+            val en = eo.str("en", "sentence").trim()
+            val zh = eo.str("zh", "cn", "translation").trim()
+            if (en.isNotEmpty()) examples += ExampleSentence(en, zh)
+        }
+        if (examples.isEmpty()) {
+            val en = obj.str("example", "sentence").trim()
+            val zh = obj.str("exampleZh", "sentenceZh").trim()
+            if (en.isNotEmpty()) examples += ExampleSentence(en, zh)
+        }
+
+        val wordForms = (obj["wordForms"] as? JsonArray)?.mapNotNull { el ->
+            val fo = el as? JsonObject ?: return@mapNotNull null
+            val label = fo.str("label").trim()
+            val form = fo.str("form").trim()
+            if (form.isNotEmpty()) WordFormEntry(label.ifEmpty { "变形" }, form) else null
+        } ?: emptyList()
+
+        val collocations = (obj["collocations"] as? JsonArray)?.mapNotNull { el ->
+            val co = el as? JsonObject ?: return@mapNotNull null
+            val phrase = co.str("phrase").trim()
+            val m = co.str("meaning").trim()
+            if (phrase.isNotEmpty()) CollocationEntry(phrase, m) else null
+        } ?: emptyList()
+
+        val derivatives = (obj["derivatives"] as? JsonArray)?.mapNotNull { el ->
+            val ro = el as? JsonObject ?: return@mapNotNull null
+            val rw = ro.str("word").trim()
+            if (rw.isNotEmpty()) RelatedWordEntry(rw, ro.str("pos").trim().ifEmpty { null }, ro.str("meaning").trim()) else null
+        } ?: emptyList()
+
+        val synonyms = (obj["synonyms"] as? JsonArray)?.mapNotNull { el ->
+            val ro = el as? JsonObject ?: return@mapNotNull null
+            val rw = ro.str("word").trim()
+            if (rw.isNotEmpty()) RelatedWordEntry(rw, ro.str("pos").trim().ifEmpty { null }, ro.str("meaning").trim()) else null
+        } ?: emptyList()
+
+        return ParsedWordEntry(
+            word = word,
+            phonetic = prons.firstOrNull()?.phonetic.orEmpty(),
+            meaning = meaning,
+            example = examples.firstOrNull()?.en.orEmpty(),
+            pronunciations = prons,
+            englishMeaning = obj.str("englishMeaning", "enDef").trim(),
+            examples = examples,
+            wordForms = wordForms,
+            collocations = collocations,
+            derivatives = derivatives,
+            synonyms = synonyms,
+            note = obj.str("note").trim(),
+        )
     }
 
     private fun JsonObject.str(vararg keys: String): String {

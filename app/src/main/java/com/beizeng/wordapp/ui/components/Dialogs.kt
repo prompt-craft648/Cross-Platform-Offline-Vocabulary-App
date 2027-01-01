@@ -1,9 +1,11 @@
 package com.beizeng.wordapp.ui.components
 
+import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
@@ -239,26 +241,25 @@ fun WordEditDialog(
 @Composable
 fun QuickSearchDialog(
     books: List<WordBook>,
-    words: List<WordCard>,
     settings: AppSettings,
     speechEngine: SpeechEngine,
+    onSearch: suspend (String) -> List<WordCard>,
+    onLookupRelatedWord: suspend (String) -> WordCard?,
     onScheduleReview: (WordCard) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val palette = WordAppTheme.palette
     var query by remember { mutableStateOf("") }
     var expandedId by remember { mutableStateOf<String?>(null) }
+    var results by remember { mutableStateOf<List<WordCard>>(emptyList()) }
+    var searching by remember { mutableStateOf(true) }
     val bookNameMap = remember(books) { books.associate { it.id to it.name } }
 
-    val results = remember(query, words) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) words.take(30)
-        else words.filter {
-            it.word.lowercase().contains(q) ||
-                it.meaning.lowercase().contains(q) ||
-                it.note.lowercase().contains(q) ||
-                it.englishMeaning.lowercase().contains(q)
-        }.take(60)
+    LaunchedEffect(query) {
+        searching = true
+        if (query.isNotBlank()) delay(110L)
+        results = onSearch(query)
+        searching = false
     }
 
     Dialog(
@@ -390,7 +391,7 @@ fun QuickSearchDialog(
                                         card = card,
                                         settings = settings,
                                         speechEngine = speechEngine,
-                                        allWords = words,
+                                        onLookupRelatedWord = onLookupRelatedWord,
                                         compact = true,
                                     )
                                 }
@@ -407,31 +408,36 @@ fun QuickSearchDialog(
 @Composable
 fun WalkmanSheet(
     books: List<WordBook>,
-    allWords: List<WordCard>,
-    activeBookWords: List<WordCard>,
-    todayKey: String,
     settings: AppSettings,
     speechEngine: SpeechEngine,
+    onLoadPlaylist: suspend (String) -> List<WordCard>,
     onDismiss: () -> Unit,
 ) {
     val palette = WordAppTheme.palette
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by WalkmanController.state.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var sourceKey by remember { mutableStateOf("unmastered") }
+    var loadingSource by remember { mutableStateOf(false) }
 
     val activeBookName = books.firstOrNull { it.id == settings.activeBookId }?.name ?: "当前词书"
 
     fun applySource(key: String) {
         sourceKey = key
-        val (title, list) = when (key) {
-            "due" -> "今日到期复习" to allWords.filter { SrsEngine.isDueForReview(it, todayKey) }
-            "hard" -> "全部难词精听" to allWords.filter { SrsEngine.isHardWord(it) }
-            "book_all" -> "$activeBookName · 全部" to activeBookWords
-            else -> "$activeBookName · 未掌握" to activeBookWords.filter { it.wordStatus != WordStatus.MASTERED }
+        loadingSource = true
+        scope.launch {
+            val title = when (key) {
+                "due" -> "今日到期复习"
+                "hard" -> "全部难词精听"
+                "book_all" -> "$activeBookName · 全部"
+                else -> "$activeBookName · 未掌握"
+            }
+            val list = onLoadPlaylist(key)
+            WalkmanController.setPlaylist(title, list, settings.speechRate)
+            loadingSource = false
         }
-        WalkmanController.setPlaylist(title, list, settings.speechRate)
     }
 
     LaunchedEffect(Unit) {
@@ -734,7 +740,8 @@ fun ImportDialog(
     val scope = rememberCoroutineScope()
 
     var pastedText by remember { mutableStateOf("") }
-    var fileText by remember { mutableStateOf<String?>(null) }
+    var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var backupRawText by remember { mutableStateOf<String?>(null) }
     var fileName by remember { mutableStateOf<String?>(null) }
     var isParsing by remember { mutableStateOf(false) }
     var isImporting by remember { mutableStateOf(false) }
@@ -749,8 +756,6 @@ fun ImportDialog(
     var newBookName by remember { mutableStateOf("") }
     var overwriteDuplicates by remember { mutableStateOf(false) }
 
-    val activeSourceText = fileText ?: pastedText
-
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             isParsing = true
@@ -764,28 +769,22 @@ fun ImportDialog(
                     }
                     display ?: uri.lastPathSegment?.substringAfterLast('/')
                 }
-                val decoded = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    }.getOrNull()?.let { WordbookParser.decodeSmart(it) }
-                }
-                if (decoded != null) {
-                    fileText = decoded
-                    fileName = resolvedName
-                    createNewBook = true
-                    if (!resolvedName.isNullOrBlank()) {
-                        newBookName = resolvedName.substringBeforeLast('.')
-                    }
-                } else {
-                    isParsing = false
+                selectedUri = uri
+                fileName = resolvedName
+                createNewBook = true
+                if (!resolvedName.isNullOrBlank()) {
+                    newBookName = resolvedName.substringBeforeLast('.')
                 }
             }
         }
     }
 
-    LaunchedEffect(activeSourceText, fileName) {
-        if (activeSourceText.isBlank()) {
+    // Stream large SAF files directly from InputStream without holding giant raw Strings in RAM (P1-11)!
+    LaunchedEffect(selectedUri, pastedText, fileName) {
+        val uri = selectedUri
+        if (uri == null && pastedText.isBlank()) {
             looksLikeFullBackup = false
+            backupRawText = null
             backupInspection = null
             backupError = null
             parsed = null
@@ -793,25 +792,72 @@ fun ImportDialog(
             return@LaunchedEffect
         }
         isParsing = true
+        backupRawText = null
         backupInspection = null
         backupError = null
-        val head = activeSourceText.take(2048).trimStart()
-        val isJsonObj = head.startsWith("{")
-        val backupCandidate = isJsonObj && (
-            activeSourceText.contains("\"books\"") ||
-                activeSourceText.contains("\"dailyLogs\"") ||
-                activeSourceText.trim() == "{}"
-            )
-        if (backupCandidate) {
-            looksLikeFullBackup = true
-            parsed = null
-            val inspectRes = onInspectBackup(activeSourceText)
-            inspectRes.onSuccess { backupInspection = it }
-                .onFailure { backupError = it.message ?: "备份校验失败" }
+
+        if (uri != null) {
+            val headProbe = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val buf = ByteArray(8192)
+                        val n = stream.read(buf).coerceAtLeast(0)
+                        WordbookParser.decodeSmart(buf.copyOf(n))
+                    }.orEmpty()
+                }.getOrDefault("")
+            }
+            val headTrim = headProbe.removePrefix("\uFEFF").trimStart()
+            val backupCandidate = headTrim.startsWith("{") && (
+                headTrim.contains("\"books\"") ||
+                    headTrim.contains("\"dailyLogs\"") ||
+                    headTrim.contains("\"version\"") ||
+                    headTrim == "{}"
+                )
+            if (backupCandidate) {
+                looksLikeFullBackup = true
+                parsed = null
+                val fullBackup = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { WordbookParser.decodeSmart(it.readBytes()) }
+                    }.getOrNull()
+                }
+                if (fullBackup == null) {
+                    backupError = "无法读取备份文件"
+                } else {
+                    backupRawText = fullBackup
+                    val inspectRes = onInspectBackup(fullBackup)
+                    inspectRes.onSuccess { backupInspection = it }
+                        .onFailure { backupError = it.message ?: "备份校验失败" }
+                }
+            } else {
+                looksLikeFullBackup = false
+                parsed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            WordbookParser.parseStream(stream, fileName)
+                        }
+                    }.getOrNull() ?: com.beizeng.wordapp.core.ParseResult(emptyList(), 0, "delimited")
+                }
+            }
         } else {
-            looksLikeFullBackup = false
-            parsed = withContext(Dispatchers.Default) {
-                WordbookParser.parseContent(activeSourceText, fileName)
+            val head = pastedText.take(2048).trimStart()
+            val backupCandidate = head.startsWith("{") && (
+                pastedText.contains("\"books\"") ||
+                    pastedText.contains("\"dailyLogs\"") ||
+                    pastedText.trim() == "{}"
+                )
+            if (backupCandidate) {
+                looksLikeFullBackup = true
+                parsed = null
+                backupRawText = pastedText
+                val inspectRes = onInspectBackup(pastedText)
+                inspectRes.onSuccess { backupInspection = it }
+                    .onFailure { backupError = it.message ?: "备份校验失败" }
+            } else {
+                looksLikeFullBackup = false
+                parsed = withContext(Dispatchers.Default) {
+                    WordbookParser.parseContent(pastedText, fileName)
+                }
             }
         }
         isParsing = false
@@ -856,7 +902,7 @@ fun ImportDialog(
                         Text(fileName?.let { "已选文件：$it（点此更换）" } ?: "从手机选择 CSV / TSV / TXT / JSON 文件")
                     }
 
-                    if (fileText != null) {
+                    if (selectedUri != null) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = palette.learnSoft,
@@ -869,12 +915,12 @@ fun ImportDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "已加载本地大文件（后台高速解析，不卡界面）",
+                                    text = "已选择本地文件（流式低内存解析，大词书不卡顿）",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = palette.learn,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { fileText = null; fileName = null }) {
+                                TextButton(onClick = { selectedUri = null; fileName = null }) {
                                     Text("清除")
                                 }
                             }
@@ -1055,8 +1101,9 @@ fun ImportDialog(
         }
     }
 
-    if (confirmBackupReplace && backupInspection != null) {
+    if (confirmBackupReplace && backupInspection != null && backupRawText != null) {
         val insp = backupInspection!!
+        val rawForRestore = backupRawText!!
         AlertDialog(
             onDismissRequest = { confirmBackupReplace = false },
             title = { Text("确认覆盖恢复本地数据？") },
@@ -1069,7 +1116,7 @@ fun ImportDialog(
                     onClick = {
                         confirmBackupReplace = false
                         isImporting = true
-                        onRestoreBackup(activeSourceText) { success ->
+                        onRestoreBackup(rawForRestore) { success ->
                             isImporting = false
                             if (success) onDismiss()
                         }

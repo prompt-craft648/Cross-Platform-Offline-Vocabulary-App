@@ -30,9 +30,49 @@ enum class ReviewAttemptType {
     DRILL,
 }
 
+@Serializable
 data class ReviewSessionItem(
     val wordId: String,
     val attemptType: ReviewAttemptType = ReviewAttemptType.DUE,
+)
+
+@Serializable
+data class PersistedSessionItem(
+    val wordId: String,
+    val stage: Int = 0,
+    val attemptType: ReviewAttemptType = ReviewAttemptType.DUE,
+)
+
+data class PersistedStudySession(
+    val sessionKey: String, // "learn" | "review"
+    val bookId: String?,
+    val scope: String,
+    val dateKey: String,
+    val initialCount: Int,
+    val completedCount: Int,
+    val items: List<PersistedSessionItem>,
+    val missedWordIds: Set<String>,
+    val startedAt: Long,
+    val updatedAt: Long,
+)
+
+data class BookWordSummary(
+    val bookId: String,
+    val totalCount: Int = 0,
+    val newCount: Int = 0,
+    val learningCount: Int = 0,
+    val reviewCount: Int = 0,
+    val masteredCount: Int = 0,
+    val dueCount: Int = 0,
+)
+
+data class GlobalWordStats(
+    val totalCount: Int = 0,
+    val learnedCount: Int = 0,
+    val masteredCount: Int = 0,
+    val dueAllCount: Int = 0,
+    val hardWordsCount: Int = 0,
+    val notesCount: Int = 0,
 )
 
 enum class LearnOutcome { REMEMBER, AGAIN, KNOWN_ALREADY }

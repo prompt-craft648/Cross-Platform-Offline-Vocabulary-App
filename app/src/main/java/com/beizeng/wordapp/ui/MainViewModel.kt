@@ -3,24 +3,36 @@ package com.beizeng.wordapp.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
 import com.beizeng.wordapp.WordAppApplication
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.audio.SpeechEngineStatus
 import com.beizeng.wordapp.audio.WalkmanController
 import com.beizeng.wordapp.core.DateUtil
-import com.beizeng.wordapp.core.SrsEngine
+import com.beizeng.wordapp.core.ForecastDay
 import com.beizeng.wordapp.data.BuiltInBookPack
+import com.beizeng.wordapp.data.db.WordListItemRow
 import com.beizeng.wordapp.model.*
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
+/**
+ * Ultra-lightweight UI state (P0-03): ZERO `words: List<WordCard>` in global state!
+ * Even with 30,000+ words in SQLite, grading a card only updates tiny SQL aggregates and the 3-card deck.
+ */
 data class MainUiState(
     val ready: Boolean = false,
     val todayKey: String = DateUtil.todayKey(),
     val books: List<WordBook> = emptyList(),
-    val words: List<WordCard> = emptyList(),
+    val bookSummaries: Map<String, BookWordSummary> = emptyMap(),
+    val globalStats: GlobalWordStats = GlobalWordStats(),
+    val forecast: List<ForecastDay> = emptyList(),
     val dailyLogs: List<DailyLog> = emptyList(),
+    val learnSession: PersistedStudySession? = null,
+    val reviewSession: PersistedStudySession? = null,
     val settings: AppSettings = AppSettings(),
     val speechStatus: SpeechEngineStatus = SpeechEngineStatus(),
     val builtInPacks: List<BuiltInBookPack> = emptyList(),
@@ -28,28 +40,42 @@ data class MainUiState(
     val activeBook: WordBook?
         get() = books.firstOrNull { it.id == settings.activeBookId } ?: books.firstOrNull()
 
-    val activeBookWords: List<WordCard>
-        get() = activeBook?.let { b -> words.filter { it.bookId == b.id } } ?: emptyList()
+    val activeBookSummary: BookWordSummary
+        get() = activeBook?.let { bookSummaries[it.id] } ?: BookWordSummary(bookId = activeBook?.id.orEmpty())
 
     val todayLog: DailyLog
         get() = dailyLogs.firstOrNull { it.date == todayKey } ?: DailyLog(todayKey)
 
     val unseenActiveCount: Int
-        get() = activeBookWords.count { it.wordStatus == WordStatus.NEW }
+        get() = activeBookSummary.newCount
 
     val remainingNewToday: Int
         get() = maxOf(0, minOf(settings.dailyNewLimit - todayLog.newLearned, unseenActiveCount))
 
     val dueActiveCount: Int
-        get() = activeBookWords.count { SrsEngine.isDueForReview(it, todayKey) }
+        get() = activeBookSummary.dueCount
 
     val dueAllCount: Int
-        get() = words.count { SrsEngine.isDueForReview(it, todayKey) }
+        get() = globalStats.dueAllCount
 
     val hardWordsCount: Int
-        get() = words.count { SrsEngine.isHardWord(it) }
+        get() = globalStats.hardWordsCount
+
+    val totalWordCount: Int
+        get() = globalStats.totalCount
+
+    val activeLearnRemainingCount: Int
+        get() = learnSession
+            ?.takeIf { it.dateKey == todayKey && it.bookId == activeBook?.id && it.items.isNotEmpty() }
+            ?.items?.size ?: 0
+
+    val activeReviewRemainingCount: Int
+        get() = reviewSession
+            ?.takeIf { it.dateKey == todayKey && it.items.isNotEmpty() }
+            ?.items?.size ?: 0
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as WordAppApplication
@@ -62,15 +88,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
-    // Single-consumer serialized write queue prevents concurrent grade/undo/star/note races (P0-06)
     private val writeQueue = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
+
+    private val globalStatsFlow: Flow<GlobalWordStats> = _todayKey.flatMapLatest { repo.observeGlobalStats(it) }
+    private val bookSummariesFlow: Flow<Map<String, BookWordSummary>> = _todayKey.flatMapLatest { repo.observeBookSummaries(it) }
+    private val forecastFlow: Flow<List<ForecastDay>> = _todayKey.flatMapLatest { repo.observeForecast(it, 7) }
+    private val learnSessionFlow: Flow<PersistedStudySession?> = repo.observeStudySession("learn")
+    private val reviewSessionFlow: Flow<PersistedStudySession?> = repo.observeStudySession("review")
 
     val uiState: StateFlow<MainUiState> = combine(
         _ready,
         _todayKey,
         repo.booksFlow,
-        repo.wordsFlow,
+        bookSummariesFlow,
+        globalStatsFlow,
+        forecastFlow,
         repo.dailyLogsFlow,
+        learnSessionFlow,
+        reviewSessionFlow,
         repo.settingsFlow,
         speechEngine.status,
         _builtInPacks,
@@ -80,11 +115,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ready = arr[0] as Boolean,
             todayKey = arr[1] as String,
             books = arr[2] as List<WordBook>,
-            words = arr[3] as List<WordCard>,
-            dailyLogs = arr[4] as List<DailyLog>,
-            settings = arr[5] as AppSettings,
-            speechStatus = arr[6] as SpeechEngineStatus,
-            builtInPacks = arr[7] as List<BuiltInBookPack>,
+            bookSummaries = arr[3] as Map<String, BookWordSummary>,
+            globalStats = arr[4] as GlobalWordStats,
+            forecast = arr[5] as List<ForecastDay>,
+            dailyLogs = arr[6] as List<DailyLog>,
+            learnSession = arr[7] as PersistedStudySession?,
+            reviewSession = arr[8] as PersistedStudySession?,
+            settings = arr[9] as AppSettings,
+            speechStatus = arr[10] as SpeechEngineStatus,
+            builtInPacks = arr[11] as List<BuiltInBookPack>,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -130,6 +169,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun showToast(msg: String) {
         _toastEvents.tryEmit(msg)
     }
+
+    // --- Paging 3 & On-Demand Queries (P0-03) ---
+
+    fun bookWordsPagingFlow(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+    ): Flow<PagingData<WordListItemRow>> {
+        return repo.pagingBookWords(bookId, filterKey, sortKey, searchQuery)
+            .cachedIn(viewModelScope)
+    }
+
+    fun observeDeckCards(ids: List<String>): Flow<Map<String, WordCard>> =
+        repo.observeWordsByIds(ids)
+
+    suspend fun getWordById(wordId: String): WordCard? = repo.getWordById(wordId)
+
+    suspend fun getWordsByIds(ids: List<String>): List<WordCard> = repo.getWordsByIds(ids)
+
+    suspend fun findWordByExactText(wordText: String): WordCard? = repo.findWordByExactText(wordText)
+
+    suspend fun searchWords(query: String): List<WordCard> = repo.searchWords(query)
+
+    suspend fun loadQuizChoices(target: WordCard): List<WordCard> = repo.sampleQuizChoices(target, 4)
+
+    suspend fun loadNewWordsForLearn(bookId: String, order: LearnOrder, limit: Int): List<WordCard> =
+        repo.getNewWordsForSession(bookId, order, limit)
+
+    suspend fun loadDueWordsForReview(
+        scope: String,
+        activeBookId: String?,
+        todayKey: String,
+        order: ReviewOrder,
+        limit: Int,
+    ): List<WordCard> = repo.getDueWordsForSession(scope, activeBookId, todayKey, order, limit)
+
+    suspend fun getFilteredBookWordIds(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+    ): List<String> = repo.getFilteredBookWordIds(bookId, filterKey, sortKey, searchQuery)
+
+    suspend fun getFilteredBookWordsForRadio(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+    ): List<WordCard> = repo.getFilteredBookWordsForRadio(bookId, filterKey, sortKey, searchQuery)
+
+    suspend fun loadWalkmanPlaylist(sourceKey: String): List<WordCard> {
+        val st = uiState.value
+        return repo.getWalkmanPlaylist(sourceKey, st.activeBook?.id, st.todayKey)
+    }
+
+    // --- Study Session Persistence (P1-01) ---
+
+    suspend fun getStudySession(sessionKey: String): PersistedStudySession? =
+        repo.getStudySession(sessionKey)
+
+    fun saveStudySession(session: PersistedStudySession) {
+        enqueueWrite { repo.saveStudySession(session) }
+    }
+
+    fun clearStudySession(sessionKey: String) {
+        enqueueWrite { repo.clearStudySession(sessionKey) }
+    }
+
+    // --- Settings & Book Mutations ---
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         enqueueWrite { repo.updateSettings(transform) }
@@ -355,6 +464,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun exportBookJson(bookId: String): String = repo.exportBookJson(bookId)
+
+    suspend fun exportBookCsv(bookId: String, hardOnly: Boolean = false): String =
+        repo.exportBookCsv(bookId, uiState.value.settings.speechLang, hardOnly)
 
     suspend fun inspectBackupJson(rawJson: String): Result<BackupInspection> =
         repo.inspectBackupJson(rawJson).map { it.first }

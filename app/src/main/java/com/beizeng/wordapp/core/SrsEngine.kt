@@ -486,17 +486,28 @@ object SrsEngine {
     fun computeTotalStudySeconds(logs: List<DailyLog>): Int =
         logs.sumOf { max(0, it.studySeconds) }
 
-    fun computeAchievements(
-        words: List<WordCard>,
+    fun buildForecastFromCounts(
+        todayKey: String,
+        countsByDate: Map<String, Int>,
+        days: Int = 7,
+    ): List<ForecastDay> {
+        return (0 until days).map { offset ->
+            val d = DateUtil.addDays(todayKey, offset.toLong())
+            ForecastDay(d, DateUtil.formatShortDate(d, todayKey), countsByDate[d] ?: 0)
+        }
+    }
+
+    fun computeAchievementsFromStats(
+        stats: GlobalWordStats,
         logs: List<DailyLog>,
-        books: List<WordBook>,
+        bookCount: Int,
         todayKey: String,
     ): List<AchievementBadge> {
-        val learned = words.count { it.wordStatus != WordStatus.NEW }
-        val mastered = words.count { it.wordStatus == WordStatus.MASTERED }
+        val learned = stats.learnedCount
+        val mastered = stats.masteredCount
         val reviews = logs.sumOf { it.reviewed }
         val streak = computeStreak(logs, todayKey)
-        val notes = words.count { it.note.isNotBlank() }
+        val notes = stats.notesCount
 
         return listOf(
             AchievementBadge("first-10", "初露锋芒", "累计学习 10 个新词", learned >= 10, "${min(learned, 10)} / 10"),
@@ -504,7 +515,26 @@ object SrsEngine {
             AchievementBadge("master-20", "长时记忆官", "20 词进入已掌握", mastered >= 20, "${min(mastered, 20)} / 20"),
             AchievementBadge("streak-7", "七日连击", "连续 7 天学习打卡", streak >= 7, "${min(streak, 7)} / 7 天"),
             AchievementBadge("review-100", "复习践行者", "累计复习 100 次", reviews >= 100, "${min(reviews, 100)} / 100"),
-            AchievementBadge("collector", "笔记词书家", "拥有≥2本词书或≥5条笔记", books.size >= 2 || notes >= 5, "${books.size} 书 · $notes 笔记"),
+            AchievementBadge("collector", "笔记词书家", "拥有≥2本词书或≥5条笔记", bookCount >= 2 || notes >= 5, "$bookCount 书 · $notes 笔记"),
+        )
+    }
+
+    fun computeAchievements(
+        words: List<WordCard>,
+        logs: List<DailyLog>,
+        books: List<WordBook>,
+        todayKey: String,
+    ): List<AchievementBadge> {
+        return computeAchievementsFromStats(
+            stats = GlobalWordStats(
+                totalCount = words.size,
+                learnedCount = words.count { it.wordStatus != WordStatus.NEW },
+                masteredCount = words.count { it.wordStatus == WordStatus.MASTERED },
+                notesCount = words.count { it.note.isNotBlank() },
+            ),
+            logs = logs,
+            bookCount = books.size,
+            todayKey = todayKey,
         )
     }
 }

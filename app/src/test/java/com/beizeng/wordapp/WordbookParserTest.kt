@@ -63,4 +63,25 @@ class WordbookParserTest {
         assertEquals(1, reparsed.entries.size)
         assertEquals(2, reparsed.entries.first().pronunciations.size)
     }
+
+    @Test
+    fun parseStream_handlesMultiLineQuotedCsvAndStreamingJsonArray() {
+        val multiLineCsv = "word,meaning,example\n\"resilient\",\"adj. 有韧性的\n能迅速恢复的\",\"She is \"\"very\"\" resilient.\""
+        val resCsv = WordbookParser.parseStream(multiLineCsv.byteInputStream(Charsets.UTF_8), "multiline.csv")
+        assertEquals(1, resCsv.entries.size)
+        assertEquals("resilient", resCsv.entries[0].word)
+        assertTrue(resCsv.entries[0].meaning.contains("\n"))
+        assertEquals("She is \"very\" resilient.", resCsv.entries[0].example)
+
+        val streamJson = """
+            [
+              {"word":"advocate","meaning":"v. 提倡；n. 提倡者","pronunciations":[{"pos":"v.","phoneticUS":"/ˈædvəkeɪt/"}]},
+              {"word":"mitigate","meaning":"v. 缓解","note":"记住 miti- 温柔"}
+            ]
+        """.trimIndent()
+        val resJson = WordbookParser.parseStream(streamJson.byteInputStream(Charsets.UTF_8), "large.json")
+        assertEquals("json", resJson.detectedFormat)
+        assertEquals(2, resJson.entries.size)
+        assertEquals("记住 miti- 温柔", resJson.entries[1].note)
+    }
 }

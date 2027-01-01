@@ -29,6 +29,8 @@ import com.beizeng.wordapp.model.*
 import com.beizeng.wordapp.ui.MainUiState
 import com.beizeng.wordapp.ui.components.*
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlin.math.max
 
 private data class LearnUndoSnapshot(
@@ -45,6 +47,14 @@ private data class LearnUndoSnapshot(
 fun LearnScreen(
     state: MainUiState,
     speechEngine: SpeechEngine,
+    onObserveDeckCards: (List<String>) -> Flow<Map<String, WordCard>>,
+    onLoadWordsByIds: suspend (List<String>) -> List<WordCard>,
+    onLoadNewWords: suspend (bookId: String, order: LearnOrder, limit: Int) -> List<WordCard>,
+    onLoadQuizChoices: suspend (WordCard) -> List<WordCard>,
+    onLookupRelatedWord: suspend (String) -> WordCard?,
+    onLoadPersistedSession: suspend () -> PersistedStudySession?,
+    onSavePersistedSession: (PersistedStudySession) -> Unit,
+    onClearPersistedSession: () -> Unit,
     onChangeStudyMode: (StudyMode) -> Unit,
     onToggleStar: (WordCard) -> Unit,
     onSaveNote: (WordCard, String) -> Unit,
@@ -67,11 +77,11 @@ fun LearnScreen(
     val settings = state.settings
     val studyMode = StudyMode.fromId(settings.studyMode)
     val learnOrder = LearnOrder.fromId(settings.learnOrder)
-    val wordMap = remember(state.words) { state.words.associateBy { it.id } }
 
     var sessionSeed by remember { mutableIntStateOf(0) }
     var extraAllowance by remember { mutableIntStateOf(0) }
     var drillWordIds by remember { mutableStateOf<List<String>?>(null) }
+    var isLoadingSession by remember { mutableStateOf(true) }
 
     var queue by remember { mutableStateOf<List<LearnSessionItem>>(emptyList()) }
     var initialSessionCount by remember { mutableIntStateOf(0) }
@@ -80,6 +90,7 @@ fun LearnScreen(
     var lastGradedStep by remember { mutableIntStateOf(-1) }
     var snapshotSeq by remember { mutableIntStateOf(0) }
     var missedWordIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var missedCardsForSummary by remember { mutableStateOf<List<WordCard>>(emptyList()) }
     var sessionStartedAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var cardShownAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -96,44 +107,137 @@ fun LearnScreen(
         onDispose { speechEngine.stopForegroundIfActive() }
     }
 
+    fun persistCurrentSession(
+        nextQueue: List<LearnSessionItem>,
+        nextCompleted: Int,
+        nextMissed: Set<String>,
+        initCount: Int = initialSessionCount,
+    ) {
+        val activeBookId = state.activeBook?.id ?: return
+        if (nextQueue.isEmpty()) {
+            onClearPersistedSession()
+            return
+        }
+        onSavePersistedSession(
+            PersistedStudySession(
+                sessionKey = "learn",
+                bookId = activeBookId,
+                scope = if (drillWordIds != null) "drill" else "default",
+                dateKey = state.todayKey,
+                initialCount = initCount,
+                completedCount = nextCompleted,
+                items = nextQueue.map { PersistedSessionItem(wordId = it.wordId, stage = it.stage) },
+                missedWordIds = nextMissed,
+                startedAt = sessionStartedAt,
+                updatedAt = System.currentTimeMillis(),
+            )
+        )
+    }
+
+    // Restore persisted Room session on entry / tab switch / process restart, or initialize fresh batch!
     LaunchedEffect(state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
         if (!state.ready) return@LaunchedEffect
-        speechEngine.stopForegroundIfActive()
-        val targetCards = if (drillWordIds != null) {
-            drillWordIds!!.mapNotNull { wordMap[it] }
-        } else {
-            val unseen = SrsEngine.orderNewWords(
-                state.activeBookWords.filter { it.wordStatus == WordStatus.NEW },
-                learnOrder,
-            )
-            val quota = if (extraAllowance > 0) extraAllowance else state.remainingNewToday
-            unseen.take(quota)
+        val activeBookId = state.activeBook?.id
+        if (activeBookId == null) {
+            queue = emptyList()
+            isLoadingSession = false
+            return@LaunchedEffect
         }
-        queue = targetCards.map { LearnSessionItem(it.id, 0) }
+        isLoadingSession = true
+        speechEngine.stopForegroundIfActive()
+
+        val restored = if (sessionSeed == 0 && extraAllowance == 0 && drillWordIds == null) {
+            onLoadPersistedSession()?.takeIf {
+                it.bookId == activeBookId && it.dateKey == state.todayKey && it.items.isNotEmpty()
+            }
+        } else null
+
+        if (restored != null) {
+            // Verify restored IDs still exist in DB
+            val existingIds = onLoadWordsByIds(restored.items.map { it.wordId }).map { it.id }.toSet()
+            val validItems = restored.items
+                .filter { it.wordId in existingIds }
+                .map { LearnSessionItem(it.wordId, it.stage) }
+            if (validItems.isNotEmpty()) {
+                queue = validItems
+                initialSessionCount = max(restored.initialCount, validItems.size + restored.completedCount)
+                completedCount = restored.completedCount
+                missedWordIds = restored.missedWordIds
+                sessionStartedAt = restored.startedAt
+                if (restored.scope == "drill") {
+                    drillWordIds = validItems.map { it.wordId }
+                }
+                cardStepCounter = 0
+                lastGradedStep = -1
+                deckPhase = DeckPhase.IDLE
+                undoStack = emptyList()
+                cardShownAt = System.currentTimeMillis()
+                revealed = false
+                pickedQuizWord = null
+                typedSpelling = ""
+                isLoadingSession = false
+                return@LaunchedEffect
+            } else {
+                onClearPersistedSession()
+            }
+        }
+
+        val targetCards = if (drillWordIds != null) {
+            onLoadWordsByIds(drillWordIds!!)
+        } else {
+            val quota = if (extraAllowance > 0) extraAllowance else state.remainingNewToday
+            onLoadNewWords(activeBookId, learnOrder, quota)
+        }
+        val newQueue = targetCards.map { LearnSessionItem(it.id, 0) }
+        queue = newQueue
         initialSessionCount = targetCards.size
         completedCount = 0
         cardStepCounter = 0
         lastGradedStep = -1
         deckPhase = DeckPhase.IDLE
         missedWordIds = emptySet()
+        missedCardsForSummary = emptyList()
         undoStack = emptyList()
         sessionStartedAt = System.currentTimeMillis()
         cardShownAt = System.currentTimeMillis()
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
+        isLoadingSession = false
+        if (newQueue.isNotEmpty()) {
+            persistCurrentSession(newQueue, 0, emptySet(), targetCards.size)
+        } else {
+            onClearPersistedSession()
+        }
     }
 
+    // 3-Card Deck Prefetch ONLY (current + next + prev) — ZERO 30k-word RAM overhead (P0-03)!
     val currentItem = queue.firstOrNull()
-    val currentCard = currentItem?.let { wordMap[it.wordId] }
     val nextItem = if (queue.size > 1) queue[1] else null
-    val nextCard = nextItem?.let { wordMap[it.wordId] }
     val prevItem = if (queue.size > 1) queue.last() else null
-    val prevCard = prevItem?.let { wordMap[it.wordId] }
+    val deckIds = remember(currentItem?.wordId, nextItem?.wordId, prevItem?.wordId) {
+        listOfNotNull(currentItem?.wordId, nextItem?.wordId, prevItem?.wordId).distinct()
+    }
+    val deckMap by remember(deckIds) {
+        if (deckIds.isEmpty()) flowOf(emptyMap()) else onObserveDeckCards(deckIds)
+    }.collectAsState(initial = emptyMap())
 
-    val quizChoices = remember(currentCard?.id, studyMode, state.words.size) {
-        if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
-            SrsEngine.generateQuizChoices(currentCard, state.words, 4)
+    val currentCard = currentItem?.let { deckMap[it.wordId] }
+    val nextCard = nextItem?.let { deckMap[it.wordId] }
+    val prevCard = prevItem?.let { deckMap[it.wordId] }
+
+    // Load missed word cards only when session completes
+    LaunchedEffect(queue.isEmpty(), missedWordIds) {
+        if (queue.isEmpty() && missedWordIds.isNotEmpty()) {
+            missedCardsForSummary = onLoadWordsByIds(missedWordIds.toList())
+        }
+    }
+
+    // Load quiz distractors on-demand via SQLite O(1) sampling
+    var quizChoices by remember { mutableStateOf<List<WordCard>>(emptyList()) }
+    LaunchedEffect(currentCard?.id, studyMode) {
+        quizChoices = if (currentCard != null && (studyMode == StudyMode.QUIZ || studyMode == StudyMode.LISTEN)) {
+            onLoadQuizChoices(currentCard)
         } else emptyList()
     }
 
@@ -157,10 +261,6 @@ fun LearnScreen(
         }
     }
 
-    /**
-     * Pure non-destructive browsing swipe: rotates the learn deck forward (next) or backward (prev)
-     * WITHOUT advancing stages or graduating the word.
-     */
     fun browseCard(forward: Boolean) {
         if (queue.size <= 1) return
         speechEngine.stopAll(AudioOwner.STUDY)
@@ -169,15 +269,16 @@ fun LearnScreen(
         pickedQuizWord = null
         typedSpelling = ""
         cardStepCounter++
-        queue = if (forward) {
+        val nextQueue = if (forward) {
             queue.drop(1) + queue.first()
         } else {
             listOf(queue.last()) + queue.dropLast(1)
         }
+        queue = nextQueue
+        persistCurrentSession(nextQueue, completedCount, missedWordIds)
     }
 
     fun handleLearnOutcome(outcome: LearnOutcome) {
-        // Guard against rapid double-tap or mid-swipe flyout races (P0-06, P1-02)
         if (deckPhase != DeckPhase.IDLE || lastGradedStep == cardStepCounter) return
         val card = currentCard ?: return
         lastGradedStep = cardStepCounter
@@ -195,12 +296,14 @@ fun LearnScreen(
         )
 
         val prevMissed = missedWordIds
-        if (outcome == LearnOutcome.AGAIN) {
-            missedWordIds = missedWordIds + card.id
+        val nextMissed = if (outcome == LearnOutcome.AGAIN) {
             speechEngine.playChime("again")
+            missedWordIds + card.id
         } else {
             speechEngine.playChime("good")
+            missedWordIds
         }
+        missedWordIds = nextMissed
 
         val isDrill = drillWordIds != null
         val graduatedNow = res.graduated && !isDrill
@@ -221,9 +324,8 @@ fun LearnScreen(
                 }
             }
         }
-        if (res.graduated) {
-            completedCount++
-        }
+        val nextCompleted = if (res.graduated) completedCount + 1 else completedCount
+        completedCount = nextCompleted
 
         undoStack = (undoStack + LearnUndoSnapshot(
             snapshotId = snapId,
@@ -240,6 +342,8 @@ fun LearnScreen(
         typedSpelling = ""
         cardStepCounter++
         queue = res.nextQueue
+        persistCurrentSession(res.nextQueue, nextCompleted, nextMissed)
+
         if (res.nextQueue.isEmpty() && initialSessionCount > 0) {
             celebrateKey++
             speechEngine.playChime("celebrate")
@@ -252,19 +356,21 @@ fun LearnScreen(
         speechEngine.stopAll(AudioOwner.STUDY)
         promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
+        var nextCompleted = completedCount
         if (last.graduated && last.previousCard != null) {
             onUndoLearnGraduation(last.previousCard, last.originalDateKey, last.studySecondsDelta)
-            completedCount = max(0, completedCount - 1)
+            nextCompleted = max(0, completedCount - 1)
         } else if (last.previousQueue.size > queue.size) {
-            // Drill graduation undo
-            completedCount = max(0, completedCount - 1)
+            nextCompleted = max(0, completedCount - 1)
         }
+        completedCount = nextCompleted
         missedWordIds = last.previousMissedWordIds
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
         cardStepCounter++
         queue = last.previousQueue
+        persistCurrentSession(last.previousQueue, nextCompleted, last.previousMissedWordIds)
         onShowToast("已撤销上一步")
     }
 
@@ -331,7 +437,11 @@ fun LearnScreen(
                 )
             }
 
-            if (currentCard == null) {
+            if (isLoadingSession || (queue.isNotEmpty() && currentCard == null)) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.learn, strokeWidth = 2.5.dp)
+                }
+            } else if (currentCard == null) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -341,7 +451,6 @@ fun LearnScreen(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     val elapsedTotal = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt().coerceAtLeast(1)
-                    val missedCards = missedWordIds.mapNotNull { wordMap[it] }
                     val hasMoreUnseen = state.unseenActiveCount > 0
 
                     if (initialSessionCount == 0 && !hasMoreUnseen) {
@@ -381,10 +490,10 @@ fun LearnScreen(
                             accentColor = palette.learn,
                             elapsedSeconds = elapsedTotal,
                             completedCount = completedCount,
-                            missedWords = missedCards,
-                            onDrillMissed = if (missedCards.isNotEmpty()) {
+                            missedWords = missedCardsForSummary,
+                            onDrillMissed = if (missedCardsForSummary.isNotEmpty()) {
                                 {
-                                    drillWordIds = missedCards.map { it.id }
+                                    drillWordIds = missedCardsForSummary.map { it.id }
                                     sessionSeed++
                                 }
                             } else null,
@@ -400,7 +509,6 @@ fun LearnScreen(
                 val stage = currentItem?.stage ?: 0
                 val totalStages = max(1, settings.learnRepeats)
 
-                // FIXED FULL-HEIGHT CARD DECK — exact same frame before & after reveal!
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -653,7 +761,7 @@ fun LearnScreen(
                                             card = currentCard,
                                             settings = settings,
                                             speechEngine = speechEngine,
-                                            allWords = state.words,
+                                            onLookupRelatedWord = onLookupRelatedWord,
                                             onSelectRelatedWord = { detailJumpCard = it },
                                         )
                                         Spacer(Modifier.height(8.dp))
@@ -664,7 +772,6 @@ fun LearnScreen(
                     }
                 }
 
-                // Honest real-gap label (P1-02) + font-scale-safe min-height bar (P1-05)
                 val remainingOther = (queue.size - 1).coerceAtLeast(0)
                 val effectiveGap = minOf(SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier), remainingOther)
                 val isFinalStage = (stage + 1) >= totalStages

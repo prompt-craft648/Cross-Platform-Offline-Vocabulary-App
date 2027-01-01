@@ -415,7 +415,7 @@ fun SettingsScreen(
                 }.getOrNull()
             } else null
         }
-        val shrunkWarning = info.wordCount < state.words.size
+        val shrunkWarning = info.wordCount < state.totalWordCount
         AlertDialog(
             onDismissRequest = {
                 if (!isRestoring) {
@@ -427,14 +427,14 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "当前本地共有 ${state.books.size} 本词书、${state.words.size} 个单词。\n" +
+                        text = "当前本地共有 ${state.books.size} 本词书、${state.totalWordCount} 个单词。\n" +
                             "恢复后将完全替换为备份中的 ${info.bookCount} 本词书、${info.wordCount} 个单词、${info.logCount} 天学习记录" +
                             (exportedLabel?.let { "（备份时间：$it）" } ?: "") + "。",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     if (shrunkWarning) {
                         Text(
-                            text = "注意：备份中的单词数少于当前本地词库（将减少 ${state.words.size - info.wordCount} 词），建议先导出当前数据以防丢失。",
+                            text = "注意：备份中的单词数少于当前本地词库（将减少 ${state.totalWordCount - info.wordCount} 词），建议先导出当前数据以防丢失。",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.danger,
                             fontWeight = FontWeight.SemiBold,

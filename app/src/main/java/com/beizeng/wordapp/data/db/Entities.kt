@@ -26,7 +26,14 @@ data class WordBookEntity(
 
 @Entity(
     tableName = "words",
-    indices = [Index("bookId"), Index("nextReviewDate")]
+    indices = [
+        Index("bookId"),
+        Index("nextReviewDate"),
+        Index(value = ["bookId", "createdAt", "id"]),
+        Index(value = ["bookId", "status", "createdAt", "id"]),
+        Index(value = ["nextReviewDate", "intervalDays", "id"]),
+        Index(value = ["bookId", "nextReviewDate", "intervalDays", "id"]),
+    ]
 )
 data class WordCardEntity(
     @PrimaryKey val id: String,
@@ -108,6 +115,71 @@ data class WordCardEntity(
     }
 }
 
+/**
+ * Lightweight list projection for BooksScreen Paging 3 — ZERO JSON column decoding while scrolling 30k+ words!
+ */
+data class WordListItemRow(
+    val id: String,
+    val bookId: String,
+    val word: String,
+    val phonetic: String,
+    val meaning: String,
+    val starred: Boolean,
+    val status: String,
+    val intervalDays: Int,
+    val reps: Int,
+    val lapses: Int,
+    val nextReviewDate: String?,
+    val note: String,
+    val createdAt: Long,
+) {
+    val wordStatus: WordStatus
+        get() = WordStatus.fromWire(status)
+}
+
+data class BookSummaryDbRow(
+    val bookId: String,
+    val totalCount: Int,
+    val newCount: Int,
+    val learningCount: Int,
+    val reviewCount: Int,
+    val masteredCount: Int,
+    val dueCount: Int,
+) {
+    fun toModel() = BookWordSummary(
+        bookId = bookId,
+        totalCount = totalCount,
+        newCount = newCount,
+        learningCount = learningCount,
+        reviewCount = reviewCount,
+        masteredCount = masteredCount,
+        dueCount = dueCount,
+    )
+}
+
+data class GlobalStatsDbRow(
+    val totalCount: Int,
+    val learnedCount: Int,
+    val masteredCount: Int,
+    val dueAllCount: Int,
+    val hardWordsCount: Int,
+    val notesCount: Int,
+) {
+    fun toModel() = GlobalWordStats(
+        totalCount = totalCount,
+        learnedCount = learnedCount,
+        masteredCount = masteredCount,
+        dueAllCount = dueAllCount,
+        hardWordsCount = hardWordsCount,
+        notesCount = notesCount,
+    )
+}
+
+data class ForecastCountRow(
+    val reviewDate: String,
+    val cnt: Int,
+)
+
 @Entity(tableName = "daily_logs")
 data class DailyLogEntity(
     @PrimaryKey val date: String,
@@ -123,6 +195,52 @@ data class DailyLogEntity(
     companion object {
         fun fromModel(l: DailyLog) = DailyLogEntity(
             l.date, l.newLearned, l.reviewed, l.forgot, l.fuzzy, l.known, l.studySeconds
+        )
+    }
+}
+
+/**
+ * Persistent Learn/Review session table (P1-01): survives tab switches, screen rotation,
+ * and OS process death for seamless "无感续学" continuation!
+ */
+@Entity(tableName = "study_sessions")
+data class StudySessionEntity(
+    @PrimaryKey val sessionKey: String,
+    val bookId: String?,
+    val scope: String,
+    val dateKey: String,
+    val initialCount: Int,
+    val completedCount: Int,
+    val itemsJson: String,
+    val missedWordIdsJson: String,
+    val startedAt: Long,
+    val updatedAt: Long,
+) {
+    fun toModel(): PersistedStudySession = PersistedStudySession(
+        sessionKey = sessionKey,
+        bookId = bookId,
+        scope = scope,
+        dateKey = dateKey,
+        initialCount = initialCount,
+        completedCount = completedCount,
+        items = runCatching { dbJson.decodeFromString<List<PersistedSessionItem>>(itemsJson) }.getOrDefault(emptyList()),
+        missedWordIds = runCatching { dbJson.decodeFromString<List<String>>(missedWordIdsJson) }.getOrDefault(emptyList()).toSet(),
+        startedAt = startedAt,
+        updatedAt = updatedAt,
+    )
+
+    companion object {
+        fun fromModel(s: PersistedStudySession) = StudySessionEntity(
+            sessionKey = s.sessionKey,
+            bookId = s.bookId,
+            scope = s.scope,
+            dateKey = s.dateKey,
+            initialCount = s.initialCount,
+            completedCount = s.completedCount,
+            itemsJson = dbJson.encodeToString(s.items),
+            missedWordIdsJson = dbJson.encodeToString(s.missedWordIds.toList()),
+            startedAt = s.startedAt,
+            updatedAt = s.updatedAt,
         )
     }
 }

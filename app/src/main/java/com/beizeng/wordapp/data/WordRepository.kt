@@ -1,39 +1,39 @@
 package com.beizeng.wordapp.data
 
 import android.content.Context
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
 import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
+import com.beizeng.wordapp.core.BackupValidator
 import com.beizeng.wordapp.core.DateUtil
+import com.beizeng.wordapp.core.ForecastDay
 import com.beizeng.wordapp.core.SrsEngine
+import com.beizeng.wordapp.core.WordbookParser
 import com.beizeng.wordapp.data.db.*
 import com.beizeng.wordapp.model.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import java.time.LocalDate
 import java.util.UUID
 import kotlin.math.max
 
 class WordRepository(
     private val context: Context,
     private val db: AppDatabase,
-    private val settingsRepo: SettingsRepository,
+    val settingsRepo: SettingsRepository,
 ) {
     private val dao = db.wordDao()
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
 
-    // Offload all Room Entity -> Domain JSON decoding off the main thread immediately (P0-03 Stage 1)
     val booksFlow: Flow<List<WordBook>> = dao.observeBooks()
-        .map { list -> list.map { it.toModel() } }
-        .flowOn(Dispatchers.Default)
-
-    val wordsFlow: Flow<List<WordCard>> = dao.observeAllWords()
         .map { list -> list.map { it.toModel() } }
         .flowOn(Dispatchers.Default)
 
@@ -43,37 +43,293 @@ class WordRepository(
 
     val settingsFlow: Flow<AppSettings> = settingsRepo.settingsFlow
 
+    fun observeGlobalStats(todayKey: String): Flow<GlobalWordStats> =
+        dao.observeGlobalStats(todayKey).map { it.toModel() }.flowOn(Dispatchers.IO)
+
+    fun observeBookSummaries(todayKey: String): Flow<Map<String, BookWordSummary>> =
+        dao.observeBookSummaries(todayKey)
+            .map { rows -> rows.associate { it.bookId to it.toModel() } }
+            .flowOn(Dispatchers.IO)
+
+    fun observeForecast(todayKey: String, days: Int = 7): Flow<List<ForecastDay>> {
+        val endDate = DateUtil.addDays(todayKey, (days - 1).toLong())
+        return dao.observeForecastCounts(todayKey, endDate)
+            .map { rows ->
+                val map = rows.associate { it.reviewDate to it.cnt }
+                SrsEngine.buildForecastFromCounts(todayKey, map, days)
+            }
+            .flowOn(Dispatchers.IO)
+    }
+
+    fun observeStudySession(sessionKey: String): Flow<PersistedStudySession?> =
+        dao.observeStudySession(sessionKey).map { it?.toModel() }.flowOn(Dispatchers.IO)
+
+    suspend fun getStudySession(sessionKey: String): PersistedStudySession? = withContext(Dispatchers.IO) {
+        dao.getStudySession(sessionKey)?.toModel()
+    }
+
+    suspend fun saveStudySession(session: PersistedStudySession) = withContext(Dispatchers.IO) {
+        dao.upsertStudySession(StudySessionEntity.fromModel(session))
+    }
+
+    suspend fun clearStudySession(sessionKey: String) = withContext(Dispatchers.IO) {
+        dao.deleteStudySession(sessionKey)
+    }
+
+    // --- Paging 3 for 30,000+ word book browser (ZERO JSON decode while scrolling! — P0-03) ---
+
+    private fun buildBookFilterSql(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+        selectColumns: String,
+        limit: Int? = null,
+    ): SimpleSQLiteQuery {
+        val where = mutableListOf("bookId = ?")
+        val args = mutableListOf<Any>(bookId)
+
+        when (filterKey) {
+            "NEW" -> where += "status = 'new'"
+            "LEARNING" -> where += "status = 'learning'"
+            "REVIEW" -> where += "status = 'review'"
+            "MASTERED" -> where += "status = 'mastered'"
+            "HARD" -> where += "(starred = 1 OR (lapses >= 2 AND status != 'mastered'))"
+        }
+
+        val q = searchQuery.trim().lowercase()
+        if (q.isNotEmpty()) {
+            val pat = "%$q%"
+            where += "(LOWER(word) LIKE ? OR LOWER(meaning) LIKE ? OR LOWER(note) LIKE ?)"
+            args += pat
+            args += pat
+            args += pat
+        }
+
+        val orderBy = when (sortKey) {
+            "ALPHA" -> "LOWER(word) ASC, id ASC"
+            "INTERVAL" -> "intervalDays ASC, createdAt ASC, id ASC"
+            "LAPSES" -> "lapses DESC, createdAt ASC, id ASC"
+            else -> "createdAt ASC, id ASC"
+        }
+
+        val limitClause = if (limit != null) " LIMIT $limit" else ""
+        val sql = "SELECT $selectColumns FROM words WHERE ${where.joinToString(" AND ")} ORDER BY $orderBy$limitClause"
+        return SimpleSQLiteQuery(sql, args.toTypedArray())
+    }
+
+    fun pagingBookWords(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+    ): Flow<PagingData<WordListItemRow>> {
+        val columns = "id, bookId, word, phonetic, meaning, starred, status, intervalDays, reps, lapses, nextReviewDate, note, createdAt"
+        return Pager(
+            config = PagingConfig(pageSize = 60, prefetchDistance = 30, enablePlaceholders = false),
+            pagingSourceFactory = {
+                dao.pagingWordsRaw(buildBookFilterSql(bookId, filterKey, sortKey, searchQuery, columns))
+            }
+        ).flow
+    }
+
+    suspend fun getFilteredBookWordIds(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+    ): List<String> = withContext(Dispatchers.IO) {
+        dao.getWordIdsRaw(buildBookFilterSql(bookId, filterKey, sortKey, searchQuery, "id"))
+    }
+
+    suspend fun getFilteredBookWordsForRadio(
+        bookId: String,
+        filterKey: String,
+        sortKey: String,
+        searchQuery: String,
+        limit: Int = 500,
+    ): List<WordCard> = withContext(Dispatchers.IO) {
+        dao.getWordsRaw(buildBookFilterSql(bookId, filterKey, sortKey, searchQuery, "*", limit = limit))
+            .map { it.toModel() }
+    }
+
+    // --- On-demand deck, search, quiz & radio loading ---
+
+    fun observeWordsByIds(ids: List<String>): Flow<Map<String, WordCard>> {
+        val distinct = ids.distinct().take(64)
+        if (distinct.isEmpty()) return flowOf(emptyMap())
+        return dao.observeWordsByIds(distinct)
+            .map { rows -> rows.associate { it.id to it.toModel() } }
+            .flowOn(Dispatchers.Default)
+    }
+
+    suspend fun getWordById(wordId: String): WordCard? = withContext(Dispatchers.IO) {
+        dao.getWordById(wordId)?.toModel()
+    }
+
+    suspend fun getWordsByIds(ids: List<String>): List<WordCard> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        val byId = HashMap<String, WordCard>(ids.size)
+        ids.distinct().chunked(400).forEach { chunk ->
+            dao.getWordsByIds(chunk).forEach { ent -> byId[ent.id] = ent.toModel() }
+        }
+        ids.mapNotNull { byId[it] }
+    }
+
+    suspend fun findWordByExactText(wordText: String): WordCard? = withContext(Dispatchers.IO) {
+        val trimmed = wordText.trim()
+        if (trimmed.isEmpty()) return@withContext null
+        dao.findWordByExactText(trimmed)?.toModel()
+    }
+
+    suspend fun searchWords(query: String, limit: Int = 60): List<WordCard> = withContext(Dispatchers.IO) {
+        val q = query.trim().lowercase()
+        val rows = if (q.isEmpty()) {
+            dao.getRecentWords(30)
+        } else {
+            dao.searchWords(pattern = "%$q%", exact = q, prefix = "$q%", limit = limit)
+        }
+        rows.map { it.toModel() }
+    }
+
+    suspend fun sampleQuizChoices(target: WordCard, count: Int = 4): List<WordCard> = withContext(Dispatchers.IO) {
+        val posMatch = Regex("^([a-z]+\\.)", RegexOption.IGNORE_CASE).find(target.meaning.trim())?.groupValues?.get(1)?.lowercase()
+        val pool = mutableListOf<WordCard>()
+        if (!posMatch.isNullOrBlank()) {
+            pool += dao.sampleQuizDistractors(target.id, "$posMatch%", 12).map { it.toModel() }
+        }
+        if (pool.size < count * 2) {
+            pool += dao.sampleQuizDistractors(target.id, "", 16).map { it.toModel() }
+        }
+        SrsEngine.generateQuizChoices(target, pool + target, count)
+    }
+
+    suspend fun getNewWordsForSession(bookId: String, order: LearnOrder, limit: Int): List<WordCard> = withContext(Dispatchers.IO) {
+        if (limit <= 0) return@withContext emptyList()
+        val rows = when (order) {
+            LearnOrder.RANDOM -> dao.getNewWordsRandom(bookId, limit)
+            LearnOrder.SHORT_FIRST -> dao.getNewWordsShortFirst(bookId, limit)
+            LearnOrder.SEQUENTIAL -> dao.getNewWordsSequential(bookId, limit)
+        }
+        rows.map { it.toModel() }
+    }
+
+    suspend fun getDueWordsForSession(
+        scope: String,
+        activeBookId: String?,
+        todayKey: String,
+        order: ReviewOrder,
+        limit: Int,
+    ): List<WordCard> = withContext(Dispatchers.IO) {
+        if (limit <= 0) return@withContext emptyList()
+        val rows = when (scope) {
+            "HARD_WORDS" -> dao.getHardWords(limit)
+            "ACTIVE_BOOK" -> {
+                if (activeBookId == null) emptyList()
+                else when (order) {
+                    ReviewOrder.HARD_FIRST -> dao.getDueWordsByBookHardFirst(activeBookId, todayKey, limit)
+                    ReviewOrder.RANDOM -> dao.getDueWordsByBookRandom(activeBookId, todayKey, limit)
+                    ReviewOrder.OVERDUE_FIRST -> dao.getDueWordsByBookOverdueFirst(activeBookId, todayKey, limit)
+                }
+            }
+            else -> when (order) {
+                ReviewOrder.HARD_FIRST -> dao.getDueWordsAllHardFirst(todayKey, limit)
+                ReviewOrder.RANDOM -> dao.getDueWordsAllRandom(todayKey, limit)
+                ReviewOrder.OVERDUE_FIRST -> dao.getDueWordsAllOverdueFirst(todayKey, limit)
+            }
+        }
+        rows.map { it.toModel() }
+    }
+
+    suspend fun getWalkmanPlaylist(
+        sourceKey: String,
+        activeBookId: String?,
+        todayKey: String,
+        limit: Int = 500,
+    ): List<WordCard> = withContext(Dispatchers.IO) {
+        val rows = when (sourceKey) {
+            "due" -> dao.getDueWordsAllOverdueFirst(todayKey, limit)
+            "hard" -> dao.getHardWords(limit)
+            "book_all" -> if (activeBookId != null) dao.getWordsByBookLimited(activeBookId, limit) else emptyList()
+            else -> if (activeBookId != null) dao.getUnmasteredWordsByBook(activeBookId, limit) else emptyList()
+        }
+        rows.map { it.toModel() }
+    }
+
     suspend fun getBuiltInPacks(): List<BuiltInBookPack> = withContext(Dispatchers.IO) {
         BuiltInPackLoader.loadPacks(context)
     }
 
     suspend fun ensureInitialized() = withContext(Dispatchers.IO) {
-        if (!settingsRepo.isStarterSeeded()) {
-            val packs = BuiltInPackLoader.loadPacks(context)
-            val starter = packs.firstOrNull()
-            if (starter != null) {
-                val book = installBuiltInPack(starter)
-                settingsRepo.updateSettings { it.copy(activeBookId = book.id) }
+        val existingBooks = dao.getAllBooks()
+        if (existingBooks.isNotEmpty()) {
+            val s = settingsRepo.getSettings()
+            if (s.activeBookId == null || existingBooks.none { it.id == s.activeBookId }) {
+                settingsRepo.updateSettings { it.copy(activeBookId = existingBooks.first().id) }
             }
-            settingsRepo.markStarterSeeded()
+            return@withContext
+        }
+
+        val packs = getBuiltInPacks()
+        val firstPack = packs.firstOrNull()
+        val now = System.currentTimeMillis()
+
+        if (firstPack != null) {
+            val book = WordBook(
+                id = "book-default-starter",
+                name = firstPack.name,
+                description = firstPack.description,
+                createdAt = now,
+                updatedAt = now,
+            )
+            val cards = firstPack.items.mapIndexed { idx, item ->
+                WordCard(
+                    id = "word-${UUID.randomUUID()}",
+                    bookId = book.id,
+                    word = item.word,
+                    phonetic = item.pronunciations.firstOrNull()?.phonetic.orEmpty(),
+                    meaning = item.meaning,
+                    example = item.examples.firstOrNull()?.en.orEmpty(),
+                    pronunciations = item.pronunciations,
+                    englishMeaning = item.englishMeaning,
+                    examples = item.examples,
+                    wordForms = item.wordForms,
+                    collocations = item.collocations,
+                    derivatives = item.derivatives,
+                    synonyms = item.synonyms,
+                    createdAt = now + idx,
+                )
+            }
+            db.withTransaction {
+                dao.upsertBook(WordBookEntity.fromModel(book))
+                cards.chunked(400).forEach { chunk ->
+                    dao.upsertWords(chunk.map { WordCardEntity.fromModel(it) })
+                }
+            }
+            settingsRepo.updateSettings { it.copy(activeBookId = book.id) }
         } else {
-            val books = dao.getAllBooks()
-            val cur = settingsRepo.getSettings()
-            if (books.isNotEmpty() && (cur.activeBookId == null || books.none { it.id == cur.activeBookId })) {
-                settingsRepo.updateSettings { it.copy(activeBookId = books.first().id) }
-            }
+            val fallbackBook = WordBook(
+                id = "book-default-starter",
+                name = "我的第一本词书",
+                description = "可点击导入添加自己的词表",
+                createdAt = now,
+                updatedAt = now,
+            )
+            dao.upsertBook(WordBookEntity.fromModel(fallbackBook))
+            settingsRepo.updateSettings { it.copy(activeBookId = fallbackBook.id) }
         }
     }
 
-    suspend fun updateSettings(transform: (AppSettings) -> AppSettings): AppSettings =
+    suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         settingsRepo.updateSettings(transform)
+    }
 
     suspend fun createBook(name: String, description: String = ""): WordBook = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val book = WordBook(
             id = "book-${UUID.randomUUID()}",
             name = name.trim(),
-            description = description,
+            description = description.trim(),
             createdAt = now,
             updatedAt = now,
         )
@@ -84,9 +340,8 @@ class WordRepository(
 
     suspend fun installBuiltInPack(pack: BuiltInBookPack): WordBook = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val bookId = "book-${UUID.randomUUID()}"
         val book = WordBook(
-            id = bookId,
+            id = "book-${UUID.randomUUID()}",
             name = pack.name,
             description = pack.description,
             createdAt = now,
@@ -95,7 +350,7 @@ class WordRepository(
         val cards = pack.items.mapIndexed { idx, item ->
             WordCard(
                 id = "word-${UUID.randomUUID()}",
-                bookId = bookId,
+                bookId = book.id,
                 word = item.word,
                 phonetic = item.pronunciations.firstOrNull()?.phonetic.orEmpty(),
                 meaning = item.meaning,
@@ -116,57 +371,59 @@ class WordRepository(
                 dao.upsertWords(chunk.map { WordCardEntity.fromModel(it) })
             }
         }
-        settingsRepo.updateSettings { it.copy(activeBookId = bookId) }
+        settingsRepo.updateSettings { it.copy(activeBookId = book.id) }
         book
     }
 
     suspend fun renameBook(bookId: String, newName: String) = withContext(Dispatchers.IO) {
-        val existing = dao.getAllBooks().firstOrNull { it.id == bookId } ?: return@withContext
-        dao.upsertBook(existing.copy(name = newName.trim(), updatedAt = System.currentTimeMillis()))
+        val all = dao.getAllBooks()
+        val target = all.firstOrNull { it.id == bookId } ?: return@withContext
+        dao.upsertBook(target.copy(name = newName.trim(), updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun resetBookProgress(bookId: String) = withContext(Dispatchers.IO) {
-        dao.resetBookProgress(bookId)
+        db.withTransaction {
+            dao.resetBookProgress(bookId)
+            dao.clearStudySessions()
+        }
     }
 
     suspend fun deleteBook(bookId: String) = withContext(Dispatchers.IO) {
         db.withTransaction {
             dao.deleteWordsByBook(bookId)
             dao.deleteBookById(bookId)
+            dao.clearStudySessions()
         }
         val remaining = dao.getAllBooks()
-        val cur = settingsRepo.getSettings()
-        if (cur.activeBookId == bookId) {
+        val currentActive = settingsRepo.getSettings().activeBookId
+        if (currentActive == bookId) {
             settingsRepo.updateSettings { it.copy(activeBookId = remaining.firstOrNull()?.id) }
         }
     }
 
     suspend fun addWord(bookId: String, entry: ParsedWordEntry): WordCard = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
         val card = WordCard(
             id = "word-${UUID.randomUUID()}",
             bookId = bookId,
             word = entry.word.trim(),
-            phonetic = entry.pronunciations.firstOrNull()?.phonetic ?: entry.phonetic,
+            phonetic = entry.pronunciations.firstOrNull()?.phonetic ?: entry.phonetic.trim(),
             meaning = entry.meaning.trim(),
-            example = entry.examples.firstOrNull()?.en ?: entry.example,
+            example = entry.examples.firstOrNull()?.en ?: entry.example.trim(),
             pronunciations = entry.pronunciations,
-            englishMeaning = entry.englishMeaning,
+            englishMeaning = entry.englishMeaning.trim(),
             examples = entry.examples,
             wordForms = entry.wordForms,
             collocations = entry.collocations,
             derivatives = entry.derivatives,
             synonyms = entry.synonyms,
             note = entry.note.trim(),
-            createdAt = System.currentTimeMillis(),
+            createdAt = now,
         )
         dao.upsertWord(WordCardEntity.fromModel(card))
         card
     }
 
-    /**
-     * Save edited content fields while preserving the latest SRS scheduling fields from DB
-     * so editing a card can NEVER overwrite concurrent SRS progress.
-     */
     suspend fun saveEditedWord(edited: WordCard) = withContext(Dispatchers.IO) {
         db.withTransaction {
             val latest = dao.getWordById(edited.id)?.toModel()
@@ -198,13 +455,13 @@ class WordRepository(
         dao.deleteWordById(wordId)
     }
 
-    // All bulk SQL operations strictly chunked by 400 inside a single transaction + scoped by sourceBookId (P0-07)
     suspend fun bulkDeleteWords(bookId: String, wordIds: List<String>) = withContext(Dispatchers.IO) {
         if (wordIds.isEmpty()) return@withContext
         db.withTransaction {
             wordIds.distinct().chunked(400).forEach { chunk ->
                 dao.deleteWordsByIdsInBook(bookId, chunk)
             }
+            dao.clearStudySessions()
         }
     }
 
@@ -214,6 +471,7 @@ class WordRepository(
             wordIds.distinct().chunked(400).forEach { chunk ->
                 dao.moveWordsToBookFromSource(sourceBookId, chunk, targetBookId)
             }
+            dao.clearStudySessions()
         }
     }
 
@@ -223,6 +481,7 @@ class WordRepository(
             wordIds.distinct().chunked(400).forEach { chunk ->
                 dao.resetWordsProgressInBook(bookId, chunk)
             }
+            dao.clearStudySessions()
         }
     }
 
@@ -235,10 +494,6 @@ class WordRepository(
         }
     }
 
-    /**
-     * Atomically apply a learn graduation against the latest DB row using column-level SRS update
-     * (never clobbering concurrent star/note edits). Returns the pre-update snapshot for exact undo.
-     */
     suspend fun commitLearnGraduationAtomic(
         wordId: String,
         action: String,
@@ -250,7 +505,12 @@ class WordRepository(
         db.withTransaction {
             val latest = dao.getWordById(wordId)?.toModel() ?: return@withTransaction
             previous = latest
-            val updated = SrsEngine.applyLearnAction(latest, action, dateKey, masteryThresholdDays)
+            val updated = SrsEngine.applyLearnAction(
+                card = latest,
+                action = action,
+                todayKey = dateKey,
+                masteryThresholdDays = masteryThresholdDays,
+            )
             dao.updateWordSrsFields(
                 wordId = wordId,
                 status = updated.status,
@@ -261,7 +521,11 @@ class WordRepository(
                 learnedDate = updated.learnedDate,
                 lastReviewedAt = updated.lastReviewedAt,
             )
-            applyDailyLogDelta(dateKey, newLearnedDelta = 1, studySecondsDelta = studySecondsDelta)
+            applyDailyLogDelta(
+                dateKey = dateKey,
+                newLearnedDelta = 1,
+                studySecondsDelta = studySecondsDelta,
+            )
         }
         previous
     }
@@ -282,14 +546,14 @@ class WordRepository(
                 learnedDate = previousCard.learnedDate,
                 lastReviewedAt = previousCard.lastReviewedAt,
             )
-            applyDailyLogDelta(originalDateKey, newLearnedDelta = -1, studySecondsDelta = -studySecondsDelta)
+            applyDailyLogDelta(
+                dateKey = originalDateKey,
+                newLearnedDelta = -1,
+                studySecondsDelta = -studySecondsDelta,
+            )
         }
     }
 
-    /**
-     * Atomically apply a formal DUE review rating against the latest DB row.
-     * RETRY and DRILL attempts NEVER modify long-term SRS schedule or double-count reviews (P0-04).
-     */
     suspend fun commitReviewAttemptAtomic(
         wordId: String,
         rating: ReviewRating,
@@ -377,7 +641,6 @@ class WordRepository(
         var scheduled = false
         db.withTransaction {
             val latest = dao.getWordById(wordId)?.toModel() ?: return@withTransaction
-            // Strict separation (P0-05): NEW words must NEVER bypass the Learn module into Review!
             if (latest.wordStatus == WordStatus.NEW) {
                 scheduled = false
                 return@withTransaction
@@ -516,10 +779,6 @@ class WordRepository(
         Triple(added, updated, skipped)
     }
 
-    /**
-     * Builds full backup JSON WITHOUT prematurely mutating `lastBackupAt` (call `markBackupCompleted()`
-     * ONLY after the user actually finishes writing the file via SAF!).
-     */
     suspend fun buildBackupJson(): String = withContext(Dispatchers.IO) {
         val currentSettings = settingsRepo.getSettings()
         val payload = BackupPayload(
@@ -555,15 +814,16 @@ class WordRepository(
         json.encodeToString(list)
     }
 
-    /**
-     * Strictly inspect & validate backup JSON BEFORE touching the database (P0-01).
-     * Explicitly rejects `{}` empty objects, unknown versions, duplicate IDs, orphan words,
-     * invalid dates/statuses, and empty backups overwriting a non-empty DB.
-     */
+    suspend fun exportBookCsv(bookId: String, speechLang: String, hardOnly: Boolean): String = withContext(Dispatchers.IO) {
+        val words = dao.getWordsByBook(bookId).map { it.toModel() }
+        val target = if (hardOnly) words.filter { SrsEngine.isBookmarkedOrHard(it) } else words
+        if (target.isEmpty()) "" else WordbookParser.exportWordsToCsv(target, speechLang)
+    }
+
     suspend fun inspectBackupJson(rawJson: String): Result<Pair<BackupInspection, BackupPayload>> = withContext(Dispatchers.Default) {
         val currentWordCount = withContext(Dispatchers.IO) { dao.getWordCount() }
         val currentBookCount = withContext(Dispatchers.IO) { dao.getBookCount() }
-        com.beizeng.wordapp.core.BackupValidator.validate(rawJson, currentWordCount, currentBookCount)
+        BackupValidator.validate(rawJson, currentWordCount, currentBookCount)
     }
 
     suspend fun restoreBackupJson(rawJson: String): BackupPayload = withContext(Dispatchers.IO) {
@@ -572,6 +832,7 @@ class WordRepository(
             dao.clearBooks()
             dao.clearWords()
             dao.clearDailyLogs()
+            dao.clearStudySessions()
             payload.books.chunked(400).forEach { chunk ->
                 dao.upsertBooks(chunk.map { WordBookEntity.fromModel(it) })
             }
@@ -582,7 +843,6 @@ class WordRepository(
                 dao.upsertDailyLogs(chunk.map { DailyLogEntity.fromModel(it) })
             }
         }
-        // Apply settings only AFTER Room transaction commits cleanly
         settingsRepo.replaceSettings(payload.settings)
         payload
     }
