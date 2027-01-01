@@ -1,0 +1,888 @@
+package com.beizeng.wordapp.ui.components
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.beizeng.wordapp.audio.SpeechEngine
+import com.beizeng.wordapp.audio.WalkmanController
+import com.beizeng.wordapp.core.SrsEngine
+import com.beizeng.wordapp.core.WordbookParser
+import com.beizeng.wordapp.model.*
+import com.beizeng.wordapp.ui.theme.WordAppTheme
+
+@Composable
+fun WordEditDialog(
+    initialCard: WordCard?,
+    speechLang: String,
+    onDismiss: () -> Unit,
+    onSave: (ParsedWordEntry, String) -> Unit,
+) {
+    val palette = WordAppTheme.palette
+    var word by remember { mutableStateOf(initialCard?.word.orEmpty()) }
+    var phoneticText by remember { mutableStateOf(initialCard?.formattedPhonetics(speechLang, "; ").orEmpty()) }
+    var meaning by remember { mutableStateOf(initialCard?.meaning.orEmpty()) }
+    var englishMeaning by remember { mutableStateOf(initialCard?.englishMeaning.orEmpty()) }
+    val firstEx = initialCard?.effectiveExamples()?.firstOrNull()
+    var exampleEn by remember { mutableStateOf(firstEx?.en.orEmpty()) }
+    var exampleZh by remember { mutableStateOf(firstEx?.zh.orEmpty()) }
+    var wordFormsText by remember {
+        mutableStateOf(initialCard?.wordForms?.joinToString("; ") { "${it.label}:${it.form}" }.orEmpty())
+    }
+    var collocationsText by remember {
+        mutableStateOf(initialCard?.collocations?.joinToString("; ") { if (it.meaning.isNotBlank()) "${it.phrase}=${it.meaning}" else it.phrase }.orEmpty())
+    }
+    var note by remember { mutableStateOf(initialCard?.note.orEmpty()) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.86f),
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (initialCard == null) "手动添加单词" else "编辑单词卡片",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.text,
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = word,
+                        onValueChange = { word = it },
+                        label = { Text("单词 *") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = phoneticText,
+                        onValueChange = { phoneticText = it },
+                        label = { Text("音标（支持多读音分号分隔，如 n. /ˈrekərd/; v. /rɪˈkɔːrd/）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = meaning,
+                        onValueChange = { meaning = it },
+                        label = { Text("中文释义 *") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = englishMeaning,
+                        onValueChange = { englishMeaning = it },
+                        label = { Text("英英释义（选填）") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = exampleEn,
+                        onValueChange = { exampleEn = it },
+                        label = { Text("英文例句（选填）") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = exampleZh,
+                        onValueChange = { exampleZh = it },
+                        label = { Text("例句中文翻译（选填）") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = wordFormsText,
+                        onValueChange = { wordFormsText = it },
+                        label = { Text("词形变化（如 过去式:recorded; 复数:records）") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = collocationsText,
+                        onValueChange = { collocationsText = it },
+                        label = { Text("高频搭配（如 break a record=打破纪录）") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedTextField(
+                        value = note,
+                        onValueChange = { note = it },
+                        label = { Text("个人记忆笔记（选填）") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("取消") }
+                    Button(
+                        enabled = word.isNotBlank() && meaning.isNotBlank(),
+                        onClick = {
+                            val prons = if (phoneticText.isNotBlank()) {
+                                WordbookParser.parsePronunciationsString(phoneticText)
+                            } else {
+                                initialCard?.pronunciations ?: emptyList()
+                            }
+                            val examples = buildList {
+                                if (exampleEn.isNotBlank()) add(ExampleSentence(exampleEn.trim(), exampleZh.trim()))
+                                initialCard?.effectiveExamples()?.drop(1)?.let { addAll(it) }
+                            }
+                            val entry = ParsedWordEntry(
+                                word = word.trim(),
+                                phonetic = prons.firstOrNull()?.phonetic ?: phoneticText.trim(),
+                                meaning = meaning.trim(),
+                                example = exampleEn.trim(),
+                                pronunciations = prons,
+                                englishMeaning = englishMeaning.trim(),
+                                examples = examples,
+                                wordForms = if (wordFormsText.isNotBlank()) WordbookParser.parseWordFormsString(wordFormsText) else emptyList(),
+                                collocations = if (collocationsText.isNotBlank()) WordbookParser.parseCollocationsString(collocationsText) else emptyList(),
+                                derivatives = initialCard?.derivatives ?: emptyList(),
+                                synonyms = initialCard?.synonyms ?: emptyList(),
+                            )
+                            onSave(entry, note.trim())
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1.4f),
+                    ) { Text("保存单词") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun QuickSearchDialog(
+    books: List<WordBook>,
+    words: List<WordCard>,
+    settings: AppSettings,
+    speechEngine: SpeechEngine,
+    onScheduleReview: (WordCard) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = WordAppTheme.palette
+    var query by remember { mutableStateOf("") }
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    val bookNameMap = remember(books) { books.associate { it.id to it.name } }
+
+    val results = remember(query, words) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) words.take(30)
+        else words.filter {
+            it.word.lowercase().contains(q) ||
+                it.meaning.lowercase().contains(q) ||
+                it.note.lowercase().contains(q) ||
+                it.englishMeaning.lowercase().contains(q)
+        }.take(60)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.84f),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("离线全局查词（英文 / 中文 / 笔记）") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = { query = "" }) {
+                                    Icon(Icons.Rounded.Clear, contentDescription = "清除")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "共匹配 ${results.size} 条（全部离线本地检索）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.muted,
+                )
+                Spacer(Modifier.height(8.dp))
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    items(results, key = { it.id }) { card ->
+                        val isExp = expandedId == card.id
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.surfaceSubtle,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandedId = if (isExp) null else card.id },
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = card.word,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontFamily = FontFamily.Serif,
+                                            color = palette.text,
+                                        )
+                                        Text(
+                                            text = card.meaning,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.muted,
+                                            maxLines = if (isExp) 4 else 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                speechEngine.speakPronunciation(
+                                                    card.word,
+                                                    card.effectivePronunciations().firstOrNull()
+                                                )
+                                            },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.VolumeUp, contentDescription = "发音", tint = palette.learn, modifier = Modifier.size(18.dp))
+                                        }
+                                        TextButton(
+                                            onClick = { onScheduleReview(card) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("今日复习", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                }
+
+                                if (isExp) {
+                                    HorizontalDivider(color = palette.border)
+                                    Text(
+                                        text = "所属词书：${bookNameMap[card.bookId] ?: "未知"} · ${formatCardStatusLabel(card)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                    )
+                                    PhoneticPillsRow(
+                                        card = card,
+                                        speechEngine = speechEngine,
+                                        speechLang = settings.speechLang,
+                                        centered = false,
+                                    )
+                                    WordDetailsSection(
+                                        card = card,
+                                        settings = settings,
+                                        speechEngine = speechEngine,
+                                        allWords = words,
+                                        compact = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WalkmanSheet(
+    books: List<WordBook>,
+    allWords: List<WordCard>,
+    activeBookWords: List<WordCard>,
+    todayKey: String,
+    settings: AppSettings,
+    speechEngine: SpeechEngine,
+    onDismiss: () -> Unit,
+) {
+    val palette = WordAppTheme.palette
+    val context = LocalContext.current
+    val state by WalkmanController.state.collectAsState()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var sourceKey by remember { mutableStateOf("unmastered") }
+
+    val activeBookName = books.firstOrNull { it.id == settings.activeBookId }?.name ?: "当前词书"
+
+    fun applySource(key: String) {
+        sourceKey = key
+        val (title, list) = when (key) {
+            "due" -> "今日到期复习" to allWords.filter { SrsEngine.isDueForReview(it, todayKey) }
+            "hard" -> "全部难词精听" to allWords.filter { SrsEngine.isHardWord(it) }
+            "book_all" -> "$activeBookName · 全部" to activeBookWords
+            else -> "$activeBookName · 未掌握" to activeBookWords.filter { it.wordStatus != WordStatus.MASTERED }
+        }
+        WalkmanController.setPlaylist(title, list, settings.speechRate)
+    }
+
+    LaunchedEffect(Unit) {
+        if (state.playlist.isEmpty()) {
+            applySource("unmastered")
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = palette.border) },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Headphones, contentDescription = null, tint = palette.review, modifier = Modifier.size(20.dp))
+                        Text("随身磨耳朵电台", style = MaterialTheme.typography.titleLarge, color = palette.text)
+                    }
+                    Text(
+                        text = "${state.title} · 支持锁屏与蓝牙耳机线控",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                    )
+                }
+                if (state.isPlaying) {
+                    TextButton(onClick = { WalkmanController.stop(context) }) {
+                        Text("停止后台", color = palette.danger)
+                    }
+                }
+            }
+
+            // Playlist Source Pills
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val sources = listOf(
+                    "unmastered" to "未掌握",
+                    "due" to "今日到期",
+                    "hard" to "难词本",
+                    "book_all" to "当前词书全部",
+                )
+                items(sources) { (key, label) ->
+                    val sel = sourceKey == key
+                    FilterChip(
+                        selected = sel,
+                        onClick = { applySource(key) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+
+            // Now Playing Card
+            val card = state.currentCard
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = palette.surfaceSubtle,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (card == null) {
+                        Text("当前分类暂无可播放单词", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
+                    } else {
+                        Text(
+                            text = "${state.currentIndex + 1} / ${state.playlist.size} · ${state.stageLabel}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.review,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = card.word,
+                            style = MaterialTheme.typography.displaySmall,
+                            color = palette.text,
+                            textAlign = TextAlign.Center,
+                        )
+                        PhoneticPillsRow(
+                            card = card,
+                            speechEngine = speechEngine,
+                            speechLang = settings.speechLang,
+                            activePronIndex = state.activePronIndex,
+                            showSlowButton = false,
+                        )
+                        Text(
+                            text = card.meaning,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.text,
+                            textAlign = TextAlign.Center,
+                        )
+                        val exs = card.effectiveExamples()
+                        val curEx = exs.getOrNull(state.activeExampleIndex) ?: exs.firstOrNull()
+                        if (curEx != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = palette.surface,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = curEx.en,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.text,
+                                    )
+                                    if (curEx.zh.isNotBlank()) {
+                                        Text(
+                                            text = curEx.zh,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.muted,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Transport Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = { WalkmanController.updateOptions(shuffle = !state.shuffle) },
+                ) {
+                    Icon(
+                        Icons.Rounded.Shuffle,
+                        contentDescription = "随机播放",
+                        tint = if (state.shuffle) palette.review else palette.muted,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                FilledTonalIconButton(onClick = { WalkmanController.prev(context) }) {
+                    Icon(Icons.Rounded.SkipPrevious, contentDescription = "上一词")
+                }
+                Spacer(Modifier.width(14.dp))
+                FilledIconButton(
+                    onClick = { WalkmanController.startOrToggle(context) },
+                    modifier = Modifier.size(58.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.review),
+                ) {
+                    Icon(
+                        imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (state.isPlaying) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                FilledTonalIconButton(onClick = { WalkmanController.next(context) }) {
+                    Icon(Icons.Rounded.SkipNext, contentDescription = "下一词")
+                }
+                Spacer(Modifier.width(10.dp))
+                IconButton(
+                    onClick = { WalkmanController.updateOptions(loop = !state.loop) },
+                ) {
+                    Icon(
+                        Icons.Rounded.Repeat,
+                        contentDescription = "列表循环",
+                        tint = if (state.loop) palette.review else palette.muted,
+                    )
+                }
+            }
+
+            // Fine-grained Radio Controls
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.surfaceSubtle,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("每音标朗读次数", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(1, 2, 3).forEach { n ->
+                                FilterChip(
+                                    selected = state.wordRepeats == n,
+                                    onClick = { WalkmanController.updateOptions(wordRepeats = n) },
+                                    label = { Text("${n}遍") },
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("连读全部英文例句", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Switch(
+                            checked = state.readExample,
+                            onCheckedChange = { WalkmanController.updateOptions(readExample = it) },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("语速", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0.75f to "0.75x", 0.9f to "0.9x", 1.0f to "1.0x", 1.15f to "1.15x").forEach { (r, lbl) ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(state.rate - r) < 0.04f,
+                                    onClick = { WalkmanController.updateOptions(rate = r) },
+                                    label = { Text(lbl) },
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("词间停顿", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0.8f to "0.8s", 1.5f to "1.5s", 2.5f to "2.5s").forEach { (sec, lbl) ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(state.pauseSec - sec) < 0.1f,
+                                    onClick = { WalkmanController.updateOptions(pauseSec = sec) },
+                                    label = { Text(lbl) },
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val remText = if (state.sleepRemainingSec > 0) {
+                            "定时关闭 (${state.sleepRemainingSec / 60}m${state.sleepRemainingSec % 60}s)"
+                        } else "定时休眠"
+                        Text(remText, style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "关", 15 to "15m", 30 to "30m", 45 to "45m").forEach { (m, lbl) ->
+                                FilterChip(
+                                    selected = (m == 0 && state.sleepRemainingSec == 0),
+                                    onClick = { WalkmanController.updateOptions(sleepMinutes = m) },
+                                    label = { Text(lbl) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ImportDialog(
+    books: List<WordBook>,
+    activeBookId: String?,
+    onImportWords: (targetBookId: String?, newBookName: String?, entries: List<ParsedWordEntry>, overwrite: Boolean) -> Unit,
+    onRestoreBackup: (rawJson: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = WordAppTheme.palette
+    val context = LocalContext.current
+
+    var rawText by remember { mutableStateOf("") }
+    var fileName by remember { mutableStateOf<String?>(null) }
+    var createNewBook by remember { mutableStateOf(books.isEmpty()) }
+    var selectedBookId by remember { mutableStateOf(activeBookId ?: books.firstOrNull()?.id) }
+    var newBookName by remember { mutableStateOf("") }
+    var overwriteDuplicates by remember { mutableStateOf(false) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()?.let { bytes ->
+                rawText = WordbookParser.decodeSmart(bytes)
+                val seg = uri.lastPathSegment?.substringAfterLast('/')
+                fileName = seg
+                if (newBookName.isBlank() && !seg.isNullOrBlank()) {
+                    newBookName = seg.substringBeforeLast('.')
+                }
+            }
+        }
+    }
+
+    val looksLikeFullBackup = remember(rawText) {
+        val t = rawText.trim()
+        t.startsWith("{") && t.contains("\"books\"") && t.contains("\"dailyLogs\"")
+    }
+
+    val parsed = remember(rawText, fileName, looksLikeFullBackup) {
+        if (looksLikeFullBackup || rawText.isBlank()) null
+        else WordbookParser.parseContent(rawText, fileName)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, palette.border),
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.86f),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("导入本地词书 / 备份", style = MaterialTheme.typography.titleLarge, color = palette.text)
+                    IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { filePicker.launch(arrayOf("text/*", "application/json", "*/*")) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(fileName?.let { "已选文件：$it（点此更换）" } ?: "从手机选择 CSV / TSV / TXT / JSON 文件")
+                    }
+
+                    OutlinedTextField(
+                        value = rawText,
+                        onValueChange = { rawText = it },
+                        label = { Text("或直接粘贴词表内容（支持中英文、Tab、逗号、竖线或 JSON）") },
+                        placeholder = { Text("abandon\t/əˈbændən/\tv. 放弃；抛弃\nresilient, /rɪˈzɪljənt/, adj. 有韧性的") },
+                        minLines = 5,
+                        maxLines = 8,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (looksLikeFullBackup) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.reviewSoft,
+                            border = BorderStroke(1.dp, palette.review.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("检测到倍增词典完整备份（兼容 Web 端备份！）", style = MaterialTheme.typography.titleSmall, color = palette.review)
+                                Text("点击下方按钮即可一键还原所有词书、学习进度与打卡记录。", style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                            }
+                        }
+                    } else {
+                        // Target book choice
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = createNewBook,
+                                onClick = { createNewBook = true },
+                                label = { Text("新建词书") },
+                            )
+                            if (books.isNotEmpty()) {
+                                FilterChip(
+                                    selected = !createNewBook,
+                                    onClick = { createNewBook = false },
+                                    label = { Text("导入到已有词书") },
+                                )
+                            }
+                        }
+
+                        if (createNewBook) {
+                            OutlinedTextField(
+                                value = newBookName,
+                                onValueChange = { newBookName = it },
+                                label = { Text("新词书名称") },
+                                placeholder = { Text("例如：考研核心高频 500 词") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(books) { b ->
+                                    FilterChip(
+                                        selected = selectedBookId == b.id,
+                                        onClick = { selectedBookId = b.id },
+                                        label = { Text(b.name) },
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("遇到同名单词时覆盖释义", style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                            Switch(checked = overwriteDuplicates, onCheckedChange = { overwriteDuplicates = it })
+                        }
+
+                        if (parsed != null) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = palette.surfaceSubtle,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "解析预览：成功识别 ${parsed.entries.size} 词" +
+                                            if (parsed.skippedCount > 0) "（忽略无效行 ${parsed.skippedCount}）" else "",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (parsed.entries.isNotEmpty()) palette.ok else palette.warn,
+                                    )
+                                    parsed.entries.take(5).forEach { e ->
+                                        Text(
+                                            text = "• ${e.word}  ${e.phonetic}  —  ${e.meaning}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("取消") }
+
+                    if (looksLikeFullBackup) {
+                        Button(
+                            onClick = { onRestoreBackup(rawText) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1.5f),
+                        ) { Text("一键恢复完整备份") }
+                    } else {
+                        Button(
+                            enabled = (parsed?.entries?.isNotEmpty() == true),
+                            onClick = {
+                                val list = parsed?.entries ?: return@Button
+                                onImportWords(
+                                    if (createNewBook) null else selectedBookId,
+                                    if (createNewBook) newBookName else null,
+                                    list,
+                                    overwriteDuplicates,
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1.5f),
+                        ) { Text("确认导入 ${parsed?.entries?.size ?: 0} 词") }
+                    }
+                }
+            }
+        }
+    }
+}

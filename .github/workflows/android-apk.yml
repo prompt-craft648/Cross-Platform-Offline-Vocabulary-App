@@ -1,0 +1,101 @@
+name: Build Offline Android APK
+
+on:
+  push:
+    branches: [android, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Test & Build Offline Neural IPA APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Bundle Offline Piper VITS Neural Model & 126k US IPA Dictionary
+        run: |
+          mkdir -p app/src/main/assets/tts
+
+          echo "Downloading Piper en_US-lessac-medium ONNX neural voice..."
+          curl -fsSL --retry 4 --retry-delay 3 \
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx" \
+            -o app/src/main/assets/tts/en_US-lessac-medium.onnx
+
+          curl -fsSL --retry 4 --retry-delay 3 \
+            "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json" \
+            -o app/src/main/assets/tts/en_US-lessac-medium.onnx.json
+
+          echo "Downloading 126k American English IPA lexicon..."
+          curl -fsSL --retry 4 --retry-delay 3 \
+            "https://raw.githubusercontent.com/open-dict-data/ipa-dict/master/data/en_US.txt" \
+            | gzip -9 > app/src/main/assets/tts/en_us_ipa.tsv.gz
+
+          ls -lh app/src/main/assets/tts/
+          # Sanity check asset sizes
+          test $(stat -c%s app/src/main/assets/tts/en_US-lessac-medium.onnx) -gt 50000000
+          test $(stat -c%s app/src/main/assets/tts/en_US-lessac-medium.onnx.json) -gt 1000
+          test $(stat -c%s app/src/main/assets/tts/en_us_ipa.tsv.gz) -gt 500000
+
+      - name: Verify Zero Runtime Network Permissions or External URLs
+        run: |
+          if grep -rn "android.permission.INTERNET" app/src/main/AndroidManifest.xml; then
+            echo "ERROR: INTERNET permission must not be requested!"
+            exit 1
+          fi
+          if grep -rnE "https?://" app/src/main/java/; then
+            echo "ERROR: Runtime Kotlin source must contain zero external URLs!"
+            exit 1
+          fi
+          echo "Verified: 100% offline Android app (zero INTERNET permission, zero runtime URLs)."
+
+      - name: Run Unit Tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Build Signed Installable Offline APK
+        run: gradle assembleRelease --stacktrace
+
+      - name: Prepare Release APK Artifacts
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/beizeng-wordapp-offline-neural.apk
+          ls -lh dist/
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beizeng-wordapp-android-apk
+          path: dist/beizeng-wordapp-offline-neural.apk
+          retention-days: 90
+
+      - name: Publish Direct-Download GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: 倍增词典 Android 原生版（离线 IPA 神经语音）
+          body: |
+            ### 倍增词典 — 原生 Android 离线神经语音版
+
+            - **根源解决发音痛点**：内置 Microsoft ONNX Runtime + Piper VITS (`en_US-lessac-medium`) 神经网络人声与 126,000 词美式 IPA 音标库，**直接按音标合成人声**，彻底告别 `"to record"` / `"a record"` 拼接黑科技！
+            - **100% 纯本地离线**：不申请 `INTERNET` 联网权限，飞行模式下完整可用；内置 4 套 110 词精品词书，支持 CSV / TSV / TXT / JSON 本地导入与网页版备份互通。
+            - **蓝牙耳机防吞音 + 锁屏随身电台**：原生 `AudioTrack` -90 dBFS 保活链路 + 冷起播缓冲 + `ForegroundService` + `MediaSessionCompat` 锁屏/耳机线控磨耳朵。
+            - **清晰双模块**：严格分离「学习新词（轮内递增巩固）」与「智能复习（×1.5 倍增间隔）」。
+
+            直接下载下方 `beizeng-wordapp-offline-neural.apk` 传至 Android 手机安装即可（无需配置任何语音包）。
+          files: dist/beizeng-wordapp-offline-neural.apk
+          make_latest: true
