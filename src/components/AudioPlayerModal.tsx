@@ -81,7 +81,7 @@ export function AudioPlayerModal({
   const [stageLabel, setStageLabel] = useState('就绪 · 点击播放开始离线磨耳朵');
 
   const [wordRepeats, setWordRepeats] = useState(2);
-  const [readChinese, setReadChinese] = useState(true);
+  const [readChinese, setReadChinese] = useState(false);
   const [readExample, setReadExample] = useState(true);
   const [pauseSec, setPauseSec] = useState(1.5);
   const [rate, setRate] = useState(settings.speechRate);
