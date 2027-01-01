@@ -281,17 +281,19 @@ fun ReviewScreen(
                 val missedCards = missedWordIds.mapNotNull { wordMap[it] }
                 val remainingOutsideCap = matchingCandidates.size
 
-                val extras = if (remainingOutsideCap > 0 && scope != ReviewScope.HARD_WORDS) {
+                val extras: List<Pair<String, () -> Unit>> = if (remainingOutsideCap > 0 && scope != ReviewScope.HARD_WORDS) {
                     listOf(
                         "继续复习 +20 词" to {
                             drillWordIds = null
                             extraAllowance = 20
                             sessionSeed++
+                            Unit
                         },
                         "清空全部 ($remainingOutsideCap)" to {
                             drillWordIds = null
                             extraAllowance = Int.MAX_VALUE
                             sessionSeed++
+                            Unit
                         },
                     )
                 } else emptyList()

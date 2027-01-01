@@ -253,7 +253,11 @@ object WordbookParser {
             val entries = mutableListOf<ParsedWordEntry>()
             var skipped = 0
             for (elem in arr) {
-                val obj = elem as? JsonObject ?: run { skipped++; continue }
+                val obj = elem as? JsonObject
+                if (obj == null) {
+                    skipped++
+                    continue
+                }
                 val word = obj.str("word", "headWord", "term", "english").trim()
                 val meaning = obj.str("meaning", "translation", "zh", "cn", "definition").trim()
                 if (word.isEmpty() || meaning.isEmpty()) {

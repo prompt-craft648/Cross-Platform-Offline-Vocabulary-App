@@ -259,17 +259,19 @@ fun LearnScreen(
                         onSecondaryAction = onGoReview,
                     )
                 } else {
-                    val extras = if (hasMoreUnseen) {
+                    val extras: List<Pair<String, () -> Unit>> = if (hasMoreUnseen) {
                         listOf(
                             "+10 新词" to {
                                 drillWordIds = null
                                 extraAllowance = 10
                                 sessionSeed++
+                                Unit
                             },
                             "+20 新词" to {
                                 drillWordIds = null
                                 extraAllowance = 20
                                 sessionSeed++
+                                Unit
                             },
                         )
                     } else emptyList()
