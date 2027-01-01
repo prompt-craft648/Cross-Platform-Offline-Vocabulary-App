@@ -3,15 +3,17 @@ package com.beizeng.wordapp.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -49,10 +51,11 @@ private enum class WordFilter(val label: String) {
 private enum class WordSort(val label: String) {
     CREATED("原序"),
     ALPHA("A-Z"),
-    INTERVAL("间隔短优先"),
-    LAPSES("易错优先"),
+    INTERVAL("间隔短"),
+    LAPSES("易错"),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BooksScreen(
     state: MainUiState,
@@ -80,7 +83,8 @@ fun BooksScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var storeExpanded by remember { mutableStateOf(false) }
+    var showBookShelfSheet by remember { mutableStateOf(false) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(WordFilter.ALL) }
     var sort by remember { mutableStateOf(WordSort.CREATED) }
@@ -140,119 +144,349 @@ fun BooksScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // Header + Top Actions
-        item {
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Ultra-compact Header: Book Switcher Sheet Trigger + Utility Icons
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { showBookShelfSheet = true }
+                    .padding(vertical = 4.dp),
             ) {
-                Column {
-                    Text("我的词书", style = MaterialTheme.typography.headlineSmall, color = palette.text)
-                    Text("${state.books.size} 本词书 · 共 ${state.words.size} 个离线单词", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                Text(
+                    text = state.activeBook?.name ?: "选择词书",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = "${state.activeBookWords.size}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.learn,
+                )
+                Icon(
+                    Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "切换或管理词书",
+                    tint = palette.muted,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onOpenImport, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = "导入词书", tint = palette.text, modifier = Modifier.size(20.dp))
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = onOpenImport, shape = RoundedCornerShape(12.dp)) {
-                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("导入")
-                    }
-                    Button(onClick = { showCreateBookDialog = true }, shape = RoundedCornerShape(12.dp)) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("新建")
+                IconButton(onClick = onOpenAddWord, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Rounded.Add, contentDescription = "手动添加单词", tint = palette.text, modifier = Modifier.size(22.dp))
+                }
+                IconButton(
+                    onClick = {
+                        if (filteredWords.isEmpty()) onShowToast("当前列表为空")
+                        else onOpenWalkmanWithWords("${state.activeBook?.name.orEmpty()} (${filteredWords.size}词)", filteredWords)
+                    },
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(Icons.Rounded.Headphones, contentDescription = "听本列表", tint = palette.review, modifier = Modifier.size(20.dp))
+                }
+                IconButton(
+                    onClick = {
+                        batchMode = !batchMode
+                        selectedIds = emptySet()
+                    },
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(
+                        imageVector = if (batchMode) Icons.Rounded.Close else Icons.Rounded.CheckBox,
+                        contentDescription = "批量管理",
+                        tint = if (batchMode) palette.learn else palette.muted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        // Slim Search Bar + Sort Trigger
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surface,
+                modifier = Modifier.weight(1f),
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索单词或释义...", style = MaterialTheme.typography.bodyMedium) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = palette.muted) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "清除", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        unfocusedBorderColor = palette.border.copy(alpha = 0.4f),
+                        focusedBorderColor = palette.learn,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Box {
+                FilledTonalIconButton(
+                    onClick = { sortMenuExpanded = true },
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Rounded.Sort, contentDescription = "排序", modifier = Modifier.size(20.dp))
+                }
+                DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
+                    WordSort.entries.forEach { s ->
+                        DropdownMenuItem(
+                            text = { Text(s.label, fontWeight = if (sort == s) FontWeight.Bold else FontWeight.Normal) },
+                            trailingIcon = { if (sort == s) Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            onClick = { sort = s; sortMenuExpanded = false },
+                        )
                     }
                 }
             }
         }
 
-        // Collapsible Built-in Offline Pack Store
-        item {
+        // Single Compact Filter Strip
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(WordFilter.entries) { f ->
+                val sel = filter == f
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (sel) palette.learnSoft else palette.surface,
+                    modifier = Modifier.clickable { filter = f },
+                ) {
+                    Text(
+                        text = f.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                        color = if (sel) palette.learn else palette.muted,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+
+        // Batch Actions Strip (only when batch mode is toggled)
+        AnimatedVisibility(visible = batchMode) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = palette.surface,
-                border = BorderStroke(1.dp, palette.border),
+                color = palette.learnSoft,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("已选 ${selectedIds.size}/${filteredWords.size}", style = MaterialTheme.typography.labelMedium, color = palette.learn, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(onClick = { selectedIds = filteredWords.map { it.id }.toSet() }) { Text("全选") }
+                        if (selectedIds.isNotEmpty()) {
+                            val ids = selectedIds.toList()
+                            TextButton(onClick = { onBulkStar(ids, true) }) { Text("难词") }
+                            if (state.books.size > 1) {
+                                TextButton(onClick = { showMoveDialog = true }) { Text("移动") }
+                            }
+                            TextButton(onClick = { onBulkReset(ids); selectedIds = emptySet() }) { Text("重置") }
+                            TextButton(onClick = { onBulkDelete(ids); selectedIds = emptySet() }) { Text("删除", color = palette.danger) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Word List — starts immediately in top 25% of screen!
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (filteredWords.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("暂无匹配单词", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
+                    }
+                }
+            } else {
+                items(filteredWords, key = { it.id }) { card ->
+                    val isExpanded = expandedWordId == card.id
+                    val isChecked = card.id in selectedIds
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isChecked) palette.learnSoft else palette.surface,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { storeExpanded = !storeExpanded },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .clickable {
+                                if (batchMode) {
+                                    selectedIds = if (isChecked) selectedIds - card.id else selectedIds + card.id
+                                } else {
+                                    expandedWordId = if (isExpanded) null else card.id
+                                }
+                            },
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.learn, modifier = Modifier.size(19.dp))
-                            Column {
-                                Text("内置离线精品词库（4 套 · 110 词）", style = MaterialTheme.typography.titleSmall, color = palette.text)
-                                Text("含美式/英式双音标、双词性例句、词形搭配派生", style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                            }
-                        }
-                        Icon(
-                            imageVector = if (storeExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = palette.muted,
-                        )
-                    }
-
-                    AnimatedVisibility(visible = storeExpanded) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            state.builtInPacks.forEach { pack ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = palette.surfaceSubtle,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text("${pack.name} (${pack.items.size}词)", style = MaterialTheme.typography.titleSmall, color = palette.text)
-                                            Text(pack.description, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (batchMode) {
+                                    Icon(
+                                        imageVector = if (isChecked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (isChecked) palette.learn else palette.muted,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = card.word,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontFamily = FontFamily.Serif,
+                                            color = palette.text,
+                                        )
+                                        val firstIpa = card.effectivePronunciations().firstOrNull()?.displayIpa(state.settings.speechLang).orEmpty()
+                                        if (firstIpa.isNotBlank()) {
+                                            Text(firstIpa, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1)
                                         }
-                                        FilledTonalButton(
-                                            onClick = { onInstallBuiltInPack(pack) },
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        ) {
-                                            Text("导入", style = MaterialTheme.typography.labelMedium)
+                                        if (card.starred) {
+                                            Icon(Icons.Rounded.Star, contentDescription = null, tint = palette.warn, modifier = Modifier.size(13.dp))
+                                        }
+                                    }
+                                    Text(
+                                        text = card.meaning,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.muted,
+                                        maxLines = if (isExpanded) 5 else 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        speechEngine.speakPronunciation(card.word, card.effectivePronunciations().firstOrNull())
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "发音", tint = palette.learn, modifier = Modifier.size(18.dp))
+                                }
+                            }
+
+                            if (isExpanded && !batchMode) {
+                                HorizontalDivider(thickness = 0.5.dp, color = palette.border)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(formatCardStatusLabel(card), style = MaterialTheme.typography.labelSmall, color = palette.review)
+                                    Row {
+                                        TextButton(onClick = { onToggleStar(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                            Text(if (card.starred) "取消难词" else "标难词")
+                                        }
+                                        TextButton(onClick = { onOpenEditWord(card) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                            Text("编辑")
+                                        }
+                                        TextButton(onClick = { onDeleteWord(card.id) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                            Text("删除", color = palette.danger)
                                         }
                                     }
                                 }
+                                PhoneticPillsRow(card = card, speechEngine = speechEngine, speechLang = state.settings.speechLang, centered = false)
+                                WordDetailsSection(
+                                    card = card,
+                                    settings = state.settings,
+                                    speechEngine = speechEngine,
+                                    allWords = state.words,
+                                    compact = true,
+                                )
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        // Book Cards Carousel
-        item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(state.books, key = { it.id }) { book ->
+    // Book Switcher + Built-in Packs ModalBottomSheet (keeps main list super clean!)
+    if (showBookShelfSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showBookShelfSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = palette.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("我的词书 (${state.books.size})", style = MaterialTheme.typography.titleLarge, color = palette.text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { showBookShelfSheet = false; onOpenImport() }) { Text("导入文件") }
+                        FilledTonalButton(
+                            onClick = { showBookShelfSheet = false; showCreateBookDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) { Text("+ 新建") }
+                    }
+                }
+
+                state.books.forEach { book ->
                     val bWords = state.words.filter { it.bookId == book.id }
                     val isSelected = book.id == state.activeBook?.id
                     val total = bWords.size.coerceAtLeast(1).toFloat()
                     val mCnt = bWords.count { it.wordStatus == WordStatus.MASTERED }
-                    val rCnt = bWords.count { it.wordStatus == WordStatus.REVIEW }
-                    val lCnt = bWords.count { it.wordStatus == WordStatus.LEARNING }
+                    val rCnt = bWords.count { it.wordStatus == WordStatus.REVIEW || it.wordStatus == WordStatus.LEARNING }
                     var menuOpen by remember { mutableStateOf(false) }
 
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) palette.learnSoft else palette.surface,
-                        border = BorderStroke(if (isSelected) 1.6.dp else 1.dp, if (isSelected) palette.learn else palette.border),
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) palette.learnSoft else palette.surfaceSubtle,
                         modifier = Modifier
-                            .width(232.dp)
-                            .clickable { onSelectBook(book.id) },
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelectBook(book.id)
+                                showBookShelfSheet = false
+                            },
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
@@ -260,25 +494,26 @@ fun BooksScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = book.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (isSelected) palette.learn else palette.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = book.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isSelected) palette.learn else palette.text,
+                                    )
+                                    Text(
+                                        text = "共 ${bWords.size} 词 · 掌握 $mCnt · 在学 $rCnt",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                    )
+                                }
                                 Box {
-                                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(26.dp)) {
-                                        Icon(Icons.Rounded.Tune, contentDescription = "词书操作", tint = palette.muted, modifier = Modifier.size(16.dp))
+                                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Rounded.Tune, contentDescription = "词书管理", tint = palette.muted, modifier = Modifier.size(18.dp))
                                     }
                                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                        DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; renamingBook = book })
                                         DropdownMenuItem(
-                                            text = { Text("重命名") },
-                                            onClick = { menuOpen = false; renamingBook = book },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("导出为 CSV") },
+                                            text = { Text("导出 CSV") },
                                             onClick = {
                                                 menuOpen = false
                                                 pendingExportText = WordbookParser.exportWordsToCsv(bWords, state.settings.speechLang)
@@ -286,7 +521,7 @@ fun BooksScreen(
                                             },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("导出为完整 JSON") },
+                                            text = { Text("导出完整 JSON") },
                                             onClick = {
                                                 menuOpen = false
                                                 scope.launch {
@@ -300,295 +535,54 @@ fun BooksScreen(
                                             onClick = {
                                                 menuOpen = false
                                                 val hards = bWords.filter { SrsEngine.isHardWord(it) }
-                                                if (hards.isEmpty()) {
-                                                    onShowToast("该词书暂无难词")
-                                                } else {
+                                                if (hards.isEmpty()) onShowToast("该词书暂无难词")
+                                                else {
                                                     pendingExportText = WordbookParser.exportWordsToCsv(hards, state.settings.speechLang)
                                                     exportCsvLauncher.launch("${book.name}-难词.csv")
                                                 }
                                             },
                                         )
-                                        DropdownMenuItem(
-                                            text = { Text("重置学习进度") },
-                                            onClick = { menuOpen = false; confirmResetBook = book },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("删除词书", color = palette.danger) },
-                                            onClick = { menuOpen = false; confirmDeleteBook = book },
-                                        )
+                                        DropdownMenuItem(text = { Text("重置学习进度") }, onClick = { menuOpen = false; confirmResetBook = book })
+                                        DropdownMenuItem(text = { Text("删除词书", color = palette.danger) }, onClick = { menuOpen = false; confirmDeleteBook = book })
                                     }
                                 }
                             }
-                            Text(
-                                text = "共 ${bWords.size} 词 · 掌握 $mCnt · 复习 ${rCnt + lCnt}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
-                            )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(6.dp)
+                                    .height(5.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(palette.border),
                             ) {
                                 if (mCnt > 0) Box(Modifier.fillMaxHeight().weight(mCnt / total).background(palette.ok))
-                                if (rCnt > 0) Box(Modifier.fillMaxHeight().weight(rCnt / total).background(palette.review))
-                                if (lCnt > 0) Box(Modifier.fillMaxHeight().weight(lCnt / total).background(palette.learn))
+                                if (rCnt > 0) Box(Modifier.fillMaxHeight().weight(rCnt / total).background(palette.learn))
                             }
                         }
                     }
                 }
-            }
-        }
 
-        // Active Book Search & Controls
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("在「${state.activeBook?.name.orEmpty()}」中搜索单词或释义...") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Rounded.Clear, contentDescription = "清除")
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                HorizontalDivider(thickness = 0.5.dp, color = palette.border)
+                Text("内置离线精品词库（一键导入）", style = MaterialTheme.typography.titleSmall, color = palette.muted)
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(WordFilter.entries) { f ->
-                        FilterChip(selected = filter == f, onClick = { filter = f }, label = { Text(f.label) })
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LazyRow(
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(WordSort.entries) { s ->
-                            AssistChip(
-                                onClick = { sort = s },
-                                label = {
-                                    Text(
-                                        s.label,
-                                        color = if (sort == s) palette.learn else palette.muted,
-                                        fontWeight = if (sort == s) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // Quick action row for active filtered words
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FilledTonalButton(
-                        onClick = onOpenAddWord,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("加词", style = MaterialTheme.typography.labelMedium)
-                    }
-                    FilledTonalButton(
-                        onClick = {
-                            if (filteredWords.isEmpty()) onShowToast("当前筛选结果为空")
-                            else onOpenWalkmanWithWords("${state.activeBook?.name.orEmpty()} (${filteredWords.size}词)", filteredWords)
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Rounded.Headphones, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("听本列表", style = MaterialTheme.typography.labelMedium)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(
-                        onClick = {
-                            batchMode = !batchMode
-                            selectedIds = emptySet()
-                        },
-                    ) {
-                        Text(if (batchMode) "退出批量" else "批量管理 (${filteredWords.size})")
-                    }
-                }
-
-                AnimatedVisibility(visible = batchMode) {
+                state.builtInPacks.forEach { pack ->
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.learnSoft,
-                        border = BorderStroke(1.dp, palette.learn.copy(alpha = 0.35f)),
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.surfaceSubtle,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("已选 ${selectedIds.size} / ${filteredWords.size} 词", style = MaterialTheme.typography.labelLarge, color = palette.learn)
-                                Row {
-                                    TextButton(onClick = { selectedIds = filteredWords.map { it.id }.toSet() }) { Text("全选") }
-                                    TextButton(onClick = { selectedIds = emptySet() }) { Text("清空") }
-                                }
-                            }
-                            if (selectedIds.isNotEmpty()) {
-                                val ids = selectedIds.toList()
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    item {
-                                        AssistChip(onClick = { onBulkStar(ids, true) }, label = { Text("标为难词") })
-                                    }
-                                    item {
-                                        AssistChip(onClick = { onBulkStar(ids, false) }, label = { Text("取消难词") })
-                                    }
-                                    if (state.books.size > 1) {
-                                        item {
-                                            AssistChip(onClick = { showMoveDialog = true }, label = { Text("移动到词书") })
-                                        }
-                                    }
-                                    item {
-                                        AssistChip(onClick = { onBulkReset(ids); selectedIds = emptySet() }, label = { Text("重置进度") })
-                                    }
-                                    item {
-                                        AssistChip(
-                                            onClick = { onBulkDelete(ids); selectedIds = emptySet() },
-                                            label = { Text("删除", color = palette.danger) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Words List
-        if (filteredWords.isEmpty()) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = palette.surface,
-                    border = BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "暂无匹配单词，可以切换筛选条件或点击上方导入/添加单词。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.muted,
-                        modifier = Modifier.padding(24.dp),
-                    )
-                }
-            }
-        } else {
-            items(filteredWords, key = { it.id }) { card ->
-                val isExpanded = expandedWordId == card.id
-                val isChecked = card.id in selectedIds
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = palette.surface,
-                    border = BorderStroke(1.dp, if (isChecked) palette.learn else palette.border),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (batchMode) {
-                                selectedIds = if (isChecked) selectedIds - card.id else selectedIds + card.id
-                            } else {
-                                expandedWordId = if (isExpanded) null else card.id
-                            }
-                        },
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (batchMode) {
-                                Icon(
-                                    imageVector = if (isChecked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
-                                    contentDescription = null,
-                                    tint = if (isChecked) palette.learn else palette.muted,
-                                )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${pack.name} (${pack.items.size}词)", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                                Text(pack.description, style = MaterialTheme.typography.labelSmall, color = palette.muted)
                             }
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = card.word,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontFamily = FontFamily.Serif,
-                                        color = palette.text,
-                                    )
-                                    val firstIpa = card.effectivePronunciations().firstOrNull()?.displayIpa(state.settings.speechLang).orEmpty()
-                                    if (firstIpa.isNotBlank()) {
-                                        Text(firstIpa, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1)
-                                    }
-                                    if (card.starred) {
-                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = palette.warn, modifier = Modifier.size(14.dp))
-                                    }
-                                }
-                                Text(
-                                    text = card.meaning,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.muted,
-                                    maxLines = if (isExpanded) 5 else 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    speechEngine.speakPronunciation(card.word, card.effectivePronunciations().firstOrNull())
-                                },
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(Icons.Rounded.VolumeUp, contentDescription = "发音", tint = palette.learn, modifier = Modifier.size(19.dp))
-                            }
-                        }
-
-                        if (isExpanded && !batchMode) {
-                            HorizontalDivider(color = palette.border)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(formatCardStatusLabel(card), style = MaterialTheme.typography.labelSmall, color = palette.review)
-                                Row {
-                                    TextButton(onClick = { onToggleStar(card) }) { Text(if (card.starred) "取消难词" else "标难词") }
-                                    TextButton(onClick = { onOpenEditWord(card) }) { Text("编辑") }
-                                    TextButton(onClick = { onDeleteWord(card.id) }) { Text("删除", color = palette.danger) }
-                                }
-                            }
-                            PhoneticPillsRow(
-                                card = card,
-                                speechEngine = speechEngine,
-                                speechLang = state.settings.speechLang,
-                                centered = false,
-                            )
-                            WordDetailsSection(
-                                card = card,
-                                settings = state.settings,
-                                speechEngine = speechEngine,
-                                allWords = state.words,
-                                compact = true,
-                            )
+                            TextButton(onClick = {
+                                onInstallBuiltInPack(pack)
+                                showBookShelfSheet = false
+                            }) { Text("导入") }
                         }
                     }
                 }
@@ -596,7 +590,6 @@ fun BooksScreen(
         }
     }
 
-    // Create Book Dialog
     if (showCreateBookDialog) {
         var name by remember { mutableStateOf("") }
         var desc by remember { mutableStateOf("") }
@@ -610,19 +603,12 @@ fun BooksScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    enabled = name.isNotBlank(),
-                    onClick = {
-                        onCreateBook(name, desc)
-                        showCreateBookDialog = false
-                    },
-                ) { Text("创建") }
+                Button(enabled = name.isNotBlank(), onClick = { onCreateBook(name, desc); showCreateBookDialog = false }) { Text("创建") }
             },
             dismissButton = { TextButton(onClick = { showCreateBookDialog = false }) { Text("取消") } },
         )
     }
 
-    // Rename Book Dialog
     renamingBook?.let { b ->
         var name by remember(b.id) { mutableStateOf(b.name) }
         AlertDialog(
@@ -630,48 +616,34 @@ fun BooksScreen(
             title = { Text("重命名词书") },
             text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text("新名称") }) },
             confirmButton = {
-                Button(
-                    enabled = name.isNotBlank(),
-                    onClick = {
-                        onRenameBook(b.id, name)
-                        renamingBook = null
-                    },
-                ) { Text("保存") }
+                Button(enabled = name.isNotBlank(), onClick = { onRenameBook(b.id, name); renamingBook = null }) { Text("保存") }
             },
             dismissButton = { TextButton(onClick = { renamingBook = null }) { Text("取消") } },
         )
     }
 
-    // Confirm Reset Progress
     confirmResetBook?.let { b ->
         AlertDialog(
             onDismissRequest = { confirmResetBook = null },
             title = { Text("重置「${b.name}」进度？") },
-            text = { Text("该词书内所有单词都将恢复为未学状态，词条本身不会被删除。") },
-            confirmButton = {
-                Button(onClick = { onResetBookProgress(b.id); confirmResetBook = null }) { Text("确认重置") }
-            },
+            text = { Text("词书内所有单词将恢复为未学状态，词条本身不会被删除。") },
+            confirmButton = { Button(onClick = { onResetBookProgress(b.id); confirmResetBook = null }) { Text("确认重置") } },
             dismissButton = { TextButton(onClick = { confirmResetBook = null }) { Text("取消") } },
         )
     }
 
-    // Confirm Delete Book
     confirmDeleteBook?.let { b ->
         AlertDialog(
             onDismissRequest = { confirmDeleteBook = null },
             title = { Text("删除词书「${b.name}」？") },
-            text = { Text("词书及其中的所有单词将被永久删除，无法恢复。") },
+            text = { Text("词书及其中单词将被永久删除。") },
             confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger),
-                    onClick = { onDeleteBook(b.id); confirmDeleteBook = null },
-                ) { Text("确认删除") }
+                Button(colors = ButtonDefaults.buttonColors(containerColor = palette.danger), onClick = { onDeleteBook(b.id); confirmDeleteBook = null }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { confirmDeleteBook = null }) { Text("取消") } },
         )
     }
 
-    // Bulk Move Dialog
     if (showMoveDialog) {
         AlertDialog(
             onDismissRequest = { showMoveDialog = false },
@@ -686,9 +658,7 @@ fun BooksScreen(
                                 showMoveDialog = false
                             },
                             modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(target.name)
-                        }
+                        ) { Text(target.name) }
                     }
                 }
             },

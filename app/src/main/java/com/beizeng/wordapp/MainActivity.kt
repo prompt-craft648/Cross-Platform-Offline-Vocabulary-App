@@ -10,20 +10,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -43,7 +40,7 @@ private enum class AppTab(val label: String, val icon: ImageVector) {
     DASHBOARD("概览", Icons.Rounded.Home),
     LEARN("学新词", Icons.Rounded.AutoStories),
     REVIEW("复习", Icons.Rounded.Replay),
-    BOOKS("词书", Icons.Rounded.MenuBook),
+    BOOKS("词书", Icons.AutoMirrored.Rounded.MenuBook),
     SETTINGS("设置", Icons.Rounded.Settings),
 }
 
@@ -82,7 +79,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun BeizengWordAppRoot(vm: MainViewModel) {
     val state by vm.uiState.collectAsStateWithLifecycle()
@@ -126,96 +122,64 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
 
     Scaffold(
         containerColor = palette.bg,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = palette.surface,
-                    titleContentColor = palette.text,
-                ),
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "倍增词典",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.learnSoft,
-                        ) {
-                            Text(
-                                text = "×${state.settings.intervalMultiplier}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.learn,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showSearch = true }) {
-                        Icon(Icons.Rounded.Search, contentDescription = "全局离线查词", tint = palette.text)
-                    }
-                    IconButton(onClick = { openWalkmanSafely() }) {
-                        Box {
-                            Icon(
-                                imageVector = Icons.Rounded.Headphones,
-                                contentDescription = "随身磨耳朵电台",
-                                tint = if (walkmanState.isPlaying) palette.review else palette.text,
-                            )
-                            if (walkmanState.isPlaying) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.ok),
-                                )
-                            }
-                        }
-                    }
-                },
-            )
-        },
         bottomBar = {
-            NavigationBar(
-                containerColor = palette.surface,
-                tonalElevation = 0.dp,
-            ) {
-                AppTab.entries.forEach { tab ->
-                    val selected = currentTab == tab
-                    val badgeCount = when (tab) {
-                        AppTab.LEARN -> state.remainingNewToday
-                        AppTab.REVIEW -> state.dueAllCount
-                        else -> 0
-                    }
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = {
-                            if (tab == AppTab.REVIEW) reviewHardOnly = false
-                            currentTab = tab
-                            vm.refreshToday()
-                        },
-                        icon = {
-                            BadgedBox(
-                                badge = {
-                                    if (badgeCount > 0) {
-                                        Badge(
-                                            containerColor = if (tab == AppTab.LEARN) palette.learn else palette.review,
-                                            contentColor = Color.White,
-                                        ) {
-                                            Text(if (badgeCount > 99) "99+" else "$badgeCount")
+            Column {
+                HorizontalDivider(thickness = 0.5.dp, color = palette.border.copy(alpha = 0.7f))
+                NavigationBar(
+                    containerColor = palette.surface,
+                    tonalElevation = 0.dp,
+                ) {
+                    AppTab.entries.forEach { tab ->
+                        val selected = currentTab == tab
+                        val badgeCount = when (tab) {
+                            AppTab.LEARN -> state.remainingNewToday
+                            AppTab.REVIEW -> state.dueAllCount
+                            else -> 0
+                        }
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = {
+                                if (tab == AppTab.REVIEW) reviewHardOnly = false
+                                currentTab = tab
+                                vm.refreshToday()
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = when (tab) {
+                                    AppTab.REVIEW -> palette.review
+                                    else -> palette.learn
+                                },
+                                selectedTextColor = when (tab) {
+                                    AppTab.REVIEW -> palette.review
+                                    else -> palette.learn
+                                },
+                                indicatorColor = when (tab) {
+                                    AppTab.REVIEW -> palette.reviewSoft
+                                    else -> palette.learnSoft
+                                },
+                                unselectedIconColor = palette.muted,
+                                unselectedTextColor = palette.muted,
+                            ),
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        if (badgeCount > 0) {
+                                            Badge(
+                                                containerColor = if (tab == AppTab.LEARN) palette.learn else palette.review,
+                                                contentColor = Color.White,
+                                            ) {
+                                                Text(if (badgeCount > 99) "99+" else "$badgeCount")
+                                            }
                                         }
                                     }
+                                ) {
+                                    Icon(tab.icon, contentDescription = tab.label, modifier = Modifier.size(22.dp))
                                 }
-                            ) {
-                                Icon(tab.icon, contentDescription = tab.label)
-                            }
-                        },
-                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
-                    )
+                            },
+                            label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
                 }
             }
         },
@@ -228,20 +192,22 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
             if (!state.ready) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CircularProgressIndicator(color = palette.learn)
-                        Text("正在加载本地词库与离线语音...", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
+                        CircularProgressIndicator(color = palette.learn, strokeWidth = 2.5.dp)
+                        Text("正在加载词库与离线语音...", style = MaterialTheme.typography.bodySmall, color = palette.muted)
                     }
                 }
             } else {
                 when (currentTab) {
                     AppTab.DASHBOARD -> DashboardScreen(
                         state = state,
+                        walkmanPlaying = walkmanState.isPlaying,
                         onSelectBook = vm::selectBook,
                         onGoLearn = { currentTab = AppTab.LEARN },
                         onGoReview = { hardOnly ->
                             reviewHardOnly = hardOnly
                             currentTab = AppTab.REVIEW
                         },
+                        onOpenSearch = { showSearch = true },
                         onOpenWalkman = { openWalkmanSafely() },
                         onOpenImport = { showImport = true },
                         onGoSettings = { currentTab = AppTab.SETTINGS },
@@ -359,13 +325,14 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
         )
     }
 
-    if (addingNewWord && state.activeBook != null) {
+    val activeBook = state.activeBook
+    if (addingNewWord && activeBook != null) {
         WordEditDialog(
             initialCard = null,
             speechLang = state.settings.speechLang,
             onDismiss = { addingNewWord = false },
             onSave = { entry, note ->
-                vm.addWord(state.activeBook!!.id, entry)
+                vm.addWord(activeBook.id, entry)
                 if (note.isNotBlank()) vm.showToast("已添加单词（如需添加笔记请在卡片中保存）")
                 addingNewWord = false
             },

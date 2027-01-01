@@ -1,18 +1,19 @@
 package com.beizeng.wordapp.ui.components
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.SlowMotionVideo
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -23,7 +24,6 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.model.AppSettings
-import com.beizeng.wordapp.model.PronunciationEntry
 import com.beizeng.wordapp.model.WordCard
 import com.beizeng.wordapp.ui.theme.WordAppTheme
 
@@ -46,13 +46,12 @@ fun PhoneticPillsRow(
     FlowRow(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = if (centered) Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally) else Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (prons.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = palette.learnSoft,
-                border = BorderStroke(1.dp, palette.learn.copy(alpha = 0.25f)),
                 modifier = Modifier.clickable { speechEngine.speakPronunciation(card.word, null, slow = false) },
             ) {
                 Row(
@@ -60,17 +59,13 @@ fun PhoneticPillsRow(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.VolumeUp,
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = "朗读",
                         tint = palette.learn,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                     )
                     Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "发音",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.learn,
-                    )
+                    Text("发音", style = MaterialTheme.typography.labelLarge, color = palette.learn)
                 }
             }
         } else {
@@ -80,20 +75,16 @@ fun PhoneticPillsRow(
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = if (isActive) palette.learn else palette.surfaceSubtle,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = if (isActive) palette.learn else palette.border,
-                    ),
                     modifier = Modifier.clickable {
                         speechEngine.speakPronunciation(card.word, pron, slow = false)
                     },
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.VolumeUp,
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = "朗读该读音",
                             tint = if (isActive) Color.White else palette.learn,
                             modifier = Modifier.size(15.dp),
@@ -123,7 +114,6 @@ fun PhoneticPillsRow(
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = palette.surfaceSubtle,
-                border = BorderStroke(1.dp, palette.border),
                 modifier = Modifier.clickable {
                     speechEngine.speakPronunciation(card.word, firstPron, slow = true)
                 },
@@ -136,14 +126,10 @@ fun PhoneticPillsRow(
                         imageVector = Icons.Rounded.SlowMotionVideo,
                         contentDescription = "慢速朗读",
                         tint = palette.muted,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "慢读",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.muted,
-                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text("慢读", style = MaterialTheme.typography.labelMedium, color = palette.muted)
                 }
             }
         }
@@ -165,6 +151,7 @@ fun WordDetailsSection(
     var hideExampleZh by remember(card.id, settings.hideExampleZhByDefault) {
         mutableStateOf(settings.hideExampleZhByDefault)
     }
+    var showExtras by remember(card.id) { mutableStateOf(!compact) }
 
     val highlightTerms = remember(card.id, card.word, card.wordForms) {
         buildList {
@@ -177,13 +164,15 @@ fun WordDetailsSection(
 
     val examples = remember(card.id, card.examples, card.example) { card.effectiveExamples() }
     val wordLookup = remember(allWords) { allWords.associateBy { it.word.lowercase() } }
+    val hasExtraBlocks = card.wordForms.isNotEmpty() || card.collocations.isNotEmpty() ||
+        card.derivatives.isNotEmpty() || card.synonyms.isNotEmpty()
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 14.dp),
     ) {
-        // Core Definitions
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Core Definitions — crisp editorial typography, zero borders
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             if (settings.showChineseFirst) {
                 Text(
                     text = card.meaning,
@@ -194,7 +183,7 @@ fun WordDetailsSection(
                 if (card.englishMeaning.isNotBlank()) {
                     Text(
                         text = card.englishMeaning,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = palette.muted,
                         fontStyle = FontStyle.Italic,
                     )
@@ -210,42 +199,29 @@ fun WordDetailsSection(
                 }
                 Text(
                     text = card.meaning,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = if (card.englishMeaning.isNotBlank()) palette.muted else palette.text,
-                    fontWeight = FontWeight.Medium,
                 )
             }
         }
 
-        // Personal Note
+        // Personal Note (light tonal strip)
         if (card.note.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = palette.warnSoft,
-                border = BorderStroke(1.dp, palette.warn.copy(alpha = 0.28f)),
-                modifier = Modifier.fillMaxWidth(),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.warnSoft)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Text(
-                        text = "笔记",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.warn,
-                    )
-                    Text(
-                        text = card.note,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.text,
-                    )
-                }
+                Text("笔记", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = palette.warn)
+                Text(card.note, style = MaterialTheme.typography.bodySmall, color = palette.text)
             }
         }
 
-        // Bilingual Examples
+        // Examples — sleek left-bar quote style instead of heavy boxes
         if (examples.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -253,11 +229,7 @@ fun WordDetailsSection(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "语境例句",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.muted,
-                    )
+                    Text("例句", style = MaterialTheme.typography.labelMedium, color = palette.muted)
                     if (examples.any { it.zh.isNotBlank() }) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -282,152 +254,110 @@ fun WordDetailsSection(
                 }
 
                 examples.forEach { ex ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.surfaceSubtle,
-                        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.6f)),
-                        modifier = Modifier.fillMaxWidth(),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.surfaceSubtle.copy(alpha = 0.72f))
+                            .clickable { speechEngine.speakSentence(ex.en) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = highlightSentence(ex.en, highlightTerms, palette.learn),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.text,
+                            )
+                            if (ex.zh.isNotBlank() && !hideExampleZh) {
                                 Text(
-                                    text = highlightSentence(ex.en, highlightTerms, palette.learn),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.text,
-                                )
-                                if (ex.zh.isNotBlank() && !hideExampleZh) {
-                                    Text(
-                                        text = ex.zh,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.muted,
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { speechEngine.speakSentence(ex.en) },
-                                modifier = Modifier.size(32.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.VolumeUp,
-                                    contentDescription = "朗读例句",
-                                    tint = palette.learn,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Word Forms
-        if (card.wordForms.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "词形变化",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.muted,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    card.wordForms.forEach { wf ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = palette.surfaceSubtle,
-                            border = BorderStroke(1.dp, palette.border),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = wf.label,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = ex.zh,
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = palette.muted,
                                 )
-                                Text(
-                                    text = wf.form,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.text,
-                                )
                             }
                         }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "朗读例句",
+                            tint = palette.learn,
+                            modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                        )
                     }
                 }
             }
         }
 
-        // Collocations (clickable for offline neural TTS!)
-        if (card.collocations.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Extra lexical richness (wordForms / collocations / derivatives / synonyms)
+        if (hasExtraBlocks) {
+            if (compact && !showExtras) {
                 Text(
-                    text = "高频搭配（点击朗读）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.muted,
+                    text = "展开词形、搭配与派生词 ▾",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.learn,
+                    modifier = Modifier.clickable { showExtras = true }.padding(vertical = 2.dp),
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    card.collocations.forEach { col ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = palette.learnSoft.copy(alpha = 0.65f),
-                            border = BorderStroke(1.dp, palette.learn.copy(alpha = 0.2f)),
-                            modifier = Modifier.clickable { speechEngine.speakSentence(col.phrase) },
+            } else {
+                if (card.collocations.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("高频搭配", style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = col.phrase,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.learn,
-                                )
-                                if (col.meaning.isNotBlank()) {
-                                    Text(
-                                        text = col.meaning,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.muted,
-                                    )
+                            card.collocations.forEach { col ->
+                                Surface(
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = palette.learnSoft.copy(alpha = 0.6f),
+                                    modifier = Modifier.clickable { speechEngine.speakSentence(col.phrase) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(col.phrase, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.learn)
+                                        if (col.meaning.isNotBlank()) {
+                                            Text(col.meaning, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                if (card.wordForms.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("词形", style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            card.wordForms.forEach { wf ->
+                                Surface(shape = RoundedCornerShape(8.dp), color = palette.surfaceSubtle) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(wf.label, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                                        Text(wf.form, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = palette.text)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (card.derivatives.isNotEmpty()) {
+                    RelatedWordsBlock("派生", card.derivatives, wordLookup, speechEngine, onSelectRelatedWord)
+                }
+
+                if (card.synonyms.isNotEmpty()) {
+                    RelatedWordsBlock("近义", card.synonyms, wordLookup, speechEngine, onSelectRelatedWord)
+                }
             }
-        }
-
-        // Derivatives
-        if (card.derivatives.isNotEmpty()) {
-            RelatedWordsBlock(
-                title = "同根派生",
-                items = card.derivatives,
-                wordLookup = wordLookup,
-                speechEngine = speechEngine,
-                onSelectRelatedWord = onSelectRelatedWord,
-            )
-        }
-
-        // Synonyms
-        if (card.synonyms.isNotEmpty()) {
-            RelatedWordsBlock(
-                title = "近义辨析",
-                items = card.synonyms,
-                wordLookup = wordLookup,
-                speechEngine = speechEngine,
-                onSelectRelatedWord = onSelectRelatedWord,
-            )
         }
     }
 }
@@ -443,11 +373,7 @@ private fun RelatedWordsBlock(
 ) {
     val palette = WordAppTheme.palette
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelLarge,
-            color = palette.muted,
-        )
+        Text(title, style = MaterialTheme.typography.labelMedium, color = palette.muted)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -455,12 +381,8 @@ private fun RelatedWordsBlock(
             items.forEach { rel ->
                 val linked = wordLookup[rel.word.lowercase()]
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(9.dp),
                     color = if (linked != null) palette.reviewSoft else palette.surfaceSubtle,
-                    border = BorderStroke(
-                        1.dp,
-                        if (linked != null) palette.review.copy(alpha = 0.3f) else palette.border,
-                    ),
                     modifier = Modifier.clickable {
                         speechEngine.speakPronunciation(rel.word, null)
                         if (linked != null) onSelectRelatedWord?.invoke(linked)
@@ -477,19 +399,8 @@ private fun RelatedWordsBlock(
                             fontWeight = FontWeight.SemiBold,
                             color = if (linked != null) palette.review else palette.text,
                         )
-                        if (!rel.pos.isNullOrBlank()) {
-                            Text(
-                                text = rel.pos,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
-                            )
-                        }
                         if (rel.meaning.isNotBlank()) {
-                            Text(
-                                text = rel.meaning,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.muted,
-                            )
+                            Text(rel.meaning, style = MaterialTheme.typography.labelSmall, color = palette.muted)
                         }
                     }
                 }

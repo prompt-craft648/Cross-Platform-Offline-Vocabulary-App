@@ -1,29 +1,34 @@
 package com.beizeng.wordapp.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Notes
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -40,39 +45,75 @@ import com.beizeng.wordapp.ui.theme.WordAppTheme
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+/**
+ * Compact dropdown pill for the 5 study modes — replaces an entire bulky chip row.
+ */
 @Composable
-fun StudyModePicker(
+fun StudyModeDropdownChip(
     currentMode: StudyMode,
     accentColor: Color,
     accentSoft: Color,
     onSelect: (StudyMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val palette = WordAppTheme.palette
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(StudyMode.entries) { mode ->
-            val selected = mode == currentMode
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (selected) accentSoft else palette.surface,
-                border = BorderStroke(1.dp, if (selected) accentColor else palette.border),
-                modifier = Modifier.clickable { onSelect(mode) },
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = accentSoft,
+            modifier = Modifier.clickable { expanded = true },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = mode.label,
+                    text = currentMode.label,
                     style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    color = if (selected) accentColor else palette.muted,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    fontWeight = FontWeight.SemiBold,
+                    color = accentColor,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "切换学习模式",
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            StudyMode.entries.forEach { mode ->
+                val sel = mode == currentMode
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = mode.label,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                            color = if (sel) accentColor else MaterialTheme.colorScheme.onSurface,
+                        )
+                    },
+                    trailingIcon = {
+                        if (sel) Icon(Icons.Rounded.Check, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(mode)
+                    },
                 )
             }
         }
     }
 }
 
+/**
+ * Physics-driven silky-smooth swipeable study card:
+ * - Tracks horizontal drag + fling velocity via VelocityTracker
+ * - Subtle background deck card smoothly rises as you drag
+ * - Single tactile haptic tick the instant you cross commit threshold
+ * - Smooth inertial fly-off exit animation BEFORE committing next card (zero snap-back glitch!)
+ * - Soft spring scale+fade entrance for each incoming card
+ */
 @Composable
 fun SwipeableStudyCard(
     cardKey: String,
@@ -87,89 +128,183 @@ fun SwipeableStudyCard(
     val palette = WordAppTheme.palette
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val commitThresholdPx = (screenWidthPx * 0.28f).coerceIn(180f, 340f)
+    val flyOutX = screenWidthPx * 1.28f
+
     val offsetX = remember(cardKey) { Animatable(0f) }
+    val cardAlpha = remember(cardKey) { Animatable(0f) }
+    val cardScale = remember(cardKey) { Animatable(0.955f) }
+    var isDismissing by remember(cardKey) { mutableStateOf(false) }
+    var crossedThreshold by remember(cardKey) { mutableStateOf(false) }
 
-    val threshold = 190f
-    val progress = (abs(offsetX.value) / threshold).coerceIn(0f, 1f)
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .pointerInput(cardKey, swipeEnabled) {
-                if (!swipeEnabled) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        val cur = offsetX.value
-                        when {
-                            cur > threshold -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                scope.launch { offsetX.snapTo(0f) }
-                                onSwipeRight()
-                            }
-                            cur < -threshold -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                scope.launch { offsetX.snapTo(0f) }
-                                onSwipeLeft()
-                            }
-                            else -> {
-                                scope.launch {
-                                    offsetX.animateTo(
-                                        0f,
-                                        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    onDragCancel = {
-                        scope.launch { offsetX.animateTo(0f) }
-                    },
-                    onHorizontalDrag = { _, dragAmount ->
-                        scope.launch {
-                            offsetX.snapTo((offsetX.value + dragAmount).coerceIn(-340f, 340f))
-                        }
-                    },
-                )
-            }
-            .graphicsLayer {
-                translationX = offsetX.value
-                rotationZ = (offsetX.value / 42f).coerceIn(-7f, 7f)
-            },
-    ) {
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = palette.surface,
-            border = BorderStroke(1.dp, palette.border),
-            shadowElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 18.dp),
-                content = content,
+    // Smooth silky entrance for each new card
+    LaunchedEffect(cardKey) {
+        launch {
+            cardAlpha.animateTo(1f, tween(durationMillis = 190, easing = FastOutSlowInEasing))
+        }
+        launch {
+            cardScale.animateTo(
+                1f,
+                spring(dampingRatio = 0.84f, stiffness = 460f)
             )
         }
+    }
 
-        if (swipeEnabled && abs(offsetX.value) > 28f) {
-            val isRight = offsetX.value > 0f
-            val stampColor = if (isRight) palette.ok else palette.danger
+    val dragProgress = (abs(offsetX.value) / commitThresholdPx).coerceIn(0f, 1f)
+    val isRightDrag = offsetX.value > 0f
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            !swipeEnabled || abs(offsetX.value) < 20f -> palette.border.copy(alpha = 0.55f)
+            isRightDrag -> palette.ok.copy(alpha = 0.35f + 0.65f * dragProgress)
+            else -> palette.danger.copy(alpha = 0.35f + 0.65f * dragProgress)
+        },
+        animationSpec = tween(100),
+        label = "swipe_border",
+    )
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        // Subtle deck card underneath rises seamlessly as top card moves away
+        if (swipeEnabled && abs(offsetX.value) > 8f) {
+            val underScale = 0.945f + 0.045f * dragProgress
+            val underAlpha = 0.38f + 0.45f * dragProgress
             Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = stampColor.copy(alpha = 0.14f),
-                border = BorderStroke(2.dp, stampColor),
+                shape = RoundedCornerShape(24.dp),
+                color = palette.surfaceSubtle,
                 modifier = Modifier
-                    .align(if (isRight) Alignment.TopStart else Alignment.TopEnd)
-                    .padding(16.dp)
-                    .alpha(progress),
+                    .matchParentSize()
+                    .graphicsLayer {
+                        scaleX = underScale
+                        scaleY = underScale
+                        translationY = (1f - dragProgress) * 18f
+                        alpha = underAlpha
+                    },
+            ) {}
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerInput(cardKey, swipeEnabled) {
+                    if (!swipeEnabled) return@pointerInput
+                    val velocityTracker = VelocityTracker()
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            velocityTracker.resetTracking()
+                            crossedThreshold = false
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            if (isDismissing) return@detectHorizontalDragGestures
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            val nextX = (offsetX.value + dragAmount).coerceIn(-flyOutX, flyOutX)
+                            val nowCrossed = abs(nextX) >= commitThresholdPx
+                            if (nowCrossed && !crossedThreshold) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            crossedThreshold = nowCrossed
+                            scope.launch { offsetX.snapTo(nextX) }
+                        },
+                        onDragCancel = {
+                            if (isDismissing) return@detectHorizontalDragGestures
+                            scope.launch {
+                                offsetX.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.74f, stiffness = 420f)
+                                )
+                            }
+                        },
+                        onDragEnd = {
+                            if (isDismissing) return@detectHorizontalDragGestures
+                            val vx = velocityTracker.calculateVelocity().x
+                            val curX = offsetX.value
+                            val commitRight = curX > commitThresholdPx || (vx > 950f && curX > 48f)
+                            val commitLeft = curX < -commitThresholdPx || (vx < -950f && curX < -48f)
+
+                            when {
+                                commitRight -> {
+                                    isDismissing = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    scope.launch {
+                                        launch {
+                                            cardAlpha.animateTo(0f, tween(180, easing = FastOutLinearInEasing))
+                                        }
+                                        offsetX.animateTo(
+                                            flyOutX,
+                                            animationSpec = tween(durationMillis = 200, easing = FastOutLinearInEasing)
+                                        )
+                                        onSwipeRight()
+                                    }
+                                }
+                                commitLeft -> {
+                                    isDismissing = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    scope.launch {
+                                        launch {
+                                            cardAlpha.animateTo(0f, tween(180, easing = FastOutLinearInEasing))
+                                        }
+                                        offsetX.animateTo(
+                                            -flyOutX,
+                                            animationSpec = tween(durationMillis = 200, easing = FastOutLinearInEasing)
+                                        )
+                                        onSwipeLeft()
+                                    }
+                                }
+                                else -> {
+                                    scope.launch {
+                                        offsetX.animateTo(
+                                            0f,
+                                            spring(dampingRatio = 0.74f, stiffness = 430f)
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+                .graphicsLayer {
+                    translationX = offsetX.value
+                    rotationZ = (offsetX.value / screenWidthPx) * 14f
+                    scaleX = cardScale.value
+                    scaleY = cardScale.value
+                    alpha = cardAlpha.value
+                },
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = palette.surface,
+                border = BorderStroke(if (abs(offsetX.value) > 20f) 1.5.dp else 0.75.dp, borderColor),
+                shadowElevation = if (palette.isDark) 0.dp else 2.dp,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    text = if (isRight) rightLabel else leftLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = stampColor,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    content = content,
                 )
+            }
+
+            // Floating directional pill badge during drag
+            if (swipeEnabled && abs(offsetX.value) > 26f) {
+                val stampColor = if (isRightDrag) palette.ok else palette.danger
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = stampColor.copy(alpha = 0.92f),
+                    modifier = Modifier
+                        .align(if (isRightDrag) Alignment.TopStart else Alignment.TopEnd)
+                        .padding(16.dp)
+                        .alpha(dragProgress),
+                ) {
+                    Text(
+                        text = if (isRightDrag) rightLabel else leftLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
             }
         }
     }
@@ -195,45 +330,50 @@ fun CardMetaBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = statusSoft,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(statusColor)
+                )
                 Text(
                     text = statusLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = statusColor,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    color = palette.muted,
+                    fontWeight = FontWeight.Medium,
                 )
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onToggleStar, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleStar, modifier = Modifier.size(32.dp)) {
                     Icon(
                         imageVector = if (card.starred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
                         contentDescription = "标记难词",
-                        tint = if (card.starred) palette.warn else palette.muted,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(onClick = { editingNote = !editingNote }, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Notes,
-                        contentDescription = "记忆笔记",
-                        tint = if (card.note.isNotBlank() || editingNote) palette.learn else palette.muted,
+                        tint = if (card.starred) palette.warn else palette.muted.copy(alpha = 0.7f),
                         modifier = Modifier.size(19.dp),
                     )
                 }
-                IconButton(onClick = onEditCard, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = { editingNote = !editingNote }, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Notes,
+                        contentDescription = "记忆笔记",
+                        tint = if (card.note.isNotBlank() || editingNote) palette.learn else palette.muted.copy(alpha = 0.7f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(onClick = onEditCard, modifier = Modifier.size(32.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Edit,
                         contentDescription = "编辑卡片",
-                        tint = palette.muted,
-                        modifier = Modifier.size(18.dp),
+                        tint = palette.muted.copy(alpha = 0.7f),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
@@ -244,7 +384,7 @@ fun CardMetaBar(
                 OutlinedTextField(
                     value = draftNote,
                     onValueChange = { draftNote = it },
-                    placeholder = { Text("写下词根联想、易混词对比或个人助记...") },
+                    placeholder = { Text("写下词根联想或个人助记...") },
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
@@ -256,8 +396,8 @@ fun CardMetaBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TextButton(onClick = { editingNote = false }) { Text("取消") }
-                    Spacer(Modifier.width(6.dp))
-                    Button(
+                    Spacer(Modifier.width(4.dp))
+                    FilledTonalButton(
                         onClick = {
                             onSaveNote(draftNote)
                             editingNote = false
@@ -280,34 +420,26 @@ fun QuizPromptBlock(
 ) {
     val palette = WordAppTheme.palette
     val labels = listOf("A", "B", "C", "D")
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         choices.forEachIndexed { idx, opt ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = palette.surfaceSubtle,
-                border = BorderStroke(1.dp, palette.border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onPick(opt) },
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = palette.surface,
-                        border = BorderStroke(1.dp, palette.border),
-                    ) {
-                        Text(
-                            text = labels.getOrElse(idx) { "${idx + 1}" },
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.muted,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
+                    Text(
+                        text = labels.getOrElse(idx) { "${idx + 1}" },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.muted,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         if (isListenMode) {
                             Text(
@@ -346,11 +478,10 @@ fun QuizResultBanner(
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = if (isCorrect) palette.okSoft else palette.dangerSoft,
-        border = BorderStroke(1.dp, (if (isCorrect) palette.ok else palette.danger).copy(alpha = 0.35f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -358,11 +489,11 @@ fun QuizResultBanner(
                 imageVector = if (isCorrect) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                 contentDescription = null,
                 tint = if (isCorrect) palette.ok else palette.danger,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
             Text(
-                text = if (isCorrect) "回答正确！" else "你选了「${pickedWord?.word ?: "跳过"}」，正确答案如下",
-                style = MaterialTheme.typography.labelLarge,
+                text = if (isCorrect) "回答正确" else "你选了「${pickedWord?.word ?: "跳过"}」，正确释义如下",
+                style = MaterialTheme.typography.labelMedium,
                 color = if (isCorrect) palette.ok else palette.danger,
             )
         }
@@ -385,7 +516,7 @@ fun SpellingPromptBlock(
         val w = card.word
         when (hintLevel) {
             0 -> ""
-            1 -> "${w.firstOrNull() ?: ""} ${"_ ".repeat((w.length - 1).coerceAtLeast(0)).trim()} (${w.length}字母)"
+            1 -> "${w.firstOrNull() ?: ""} ${"_ ".repeat((w.length - 1).coerceAtLeast(0)).trim()} (${w.length})"
             else -> {
                 val show = (w.length / 2).coerceAtLeast(2).coerceAtMost(w.length)
                 w.mapIndexed { idx, ch ->
@@ -412,20 +543,14 @@ fun SpellingPromptBlock(
                 onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = false) },
                 shape = RoundedCornerShape(999.dp),
             ) {
-                Icon(Icons.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("听发音")
             }
-            OutlinedButton(
-                onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = true) },
-                shape = RoundedCornerShape(999.dp),
-            ) {
+            TextButton(onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = true) }) {
                 Text("慢读")
             }
-            OutlinedButton(
-                onClick = { hintLevel = (hintLevel + 1).coerceAtMost(2) },
-                shape = RoundedCornerShape(999.dp),
-            ) {
+            TextButton(onClick = { hintLevel = (hintLevel + 1).coerceAtMost(2) }) {
                 Text(if (hintLevel == 0) "提示" else "更多提示")
             }
         }
@@ -456,18 +581,14 @@ fun SpellingPromptBlock(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            OutlinedButton(
-                onClick = onGiveUp,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("直接看答案")
+            TextButton(onClick = onGiveUp, modifier = Modifier.weight(1f)) {
+                Text("看答案")
             }
             Button(
                 onClick = { onSubmit(typed) },
                 enabled = typed.isNotBlank(),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1.4f),
+                modifier = Modifier.weight(1.5f),
             ) {
                 Text("提交拼写")
             }
@@ -486,9 +607,8 @@ fun SpellingResultBanner(
     val diff = remember(targetWord, typedWord) { SrsEngine.computeSpellingDiff(targetWord, typedWord) }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         color = if (exact) palette.okSoft else palette.dangerSoft,
-        border = BorderStroke(1.dp, (if (exact) palette.ok else palette.danger).copy(alpha = 0.35f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -496,8 +616,8 @@ fun SpellingResultBanner(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = if (exact) "拼写完全正确！" else "你输入了：${typedWord.ifBlank { "(未输入)" }}",
-                style = MaterialTheme.typography.labelLarge,
+                text = if (exact) "拼写完全正确" else "你输入了：${typedWord.ifBlank { "(未输入)" }}",
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = if (exact) palette.ok else palette.danger,
             )
@@ -506,11 +626,6 @@ fun SpellingResultBanner(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 diff.forEach { cell ->
-                    val bg = when (cell.state) {
-                        DiffCharState.OK -> palette.okSoft
-                        DiffCharState.ERR -> palette.dangerSoft
-                        DiffCharState.MISS -> palette.warnSoft
-                    }
                     val fg = when (cell.state) {
                         DiffCharState.OK -> palette.ok
                         DiffCharState.ERR -> palette.danger
@@ -518,8 +633,7 @@ fun SpellingResultBanner(
                     }
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = bg,
-                        border = BorderStroke(1.dp, fg.copy(alpha = 0.4f)),
+                        color = fg.copy(alpha = 0.12f),
                     ) {
                         Text(
                             text = cell.char.toString(),
@@ -558,25 +672,27 @@ fun SessionSummaryCard(
     val timeText = if (mins > 0) "${mins}分${secs}秒" else "${secs}秒"
 
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(24.dp),
         color = palette.surface,
-        border = BorderStroke(1.dp, palette.border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(22.dp),
+            modifier = Modifier.padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = accentColor.copy(alpha = 0.14f),
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(accentColor.copy(alpha = 0.14f)),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.EmojiEvents,
                     contentDescription = null,
                     tint = accentColor,
-                    modifier = Modifier.padding(14.dp).size(32.dp),
+                    modifier = Modifier.size(28.dp),
                 )
             }
             Text(
@@ -593,12 +709,16 @@ fun SessionSummaryCard(
             )
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.surfaceSubtle)
+                    .padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                SummaryStatBox("本次完成", "$completedCount 词", accentColor, Modifier.weight(1f))
-                SummaryStatBox("专注耗时", timeText, palette.text, Modifier.weight(1f))
-                SummaryStatBox("需巩固词", "${missedWords.size} 词", if (missedWords.isEmpty()) palette.ok else palette.warn, Modifier.weight(1f))
+                SummaryStatItem("完成", "$completedCount 词", accentColor)
+                SummaryStatItem("耗时", timeText, palette.text)
+                SummaryStatItem("需巩固", "${missedWords.size} 词", if (missedWords.isEmpty()) palette.ok else palette.warn)
             }
 
             if (missedWords.isNotEmpty()) {
@@ -606,21 +726,12 @@ fun SessionSummaryCard(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "本轮反复/易错词：",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = palette.muted,
-                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        missedWords.take(16).forEach { w ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = palette.warnSoft,
-                                border = BorderStroke(1.dp, palette.warn.copy(alpha = 0.3f)),
-                            ) {
+                        missedWords.take(14).forEach { w ->
+                            Surface(shape = RoundedCornerShape(8.dp), color = palette.warnSoft) {
                                 Text(
                                     text = w.word,
                                     style = MaterialTheme.typography.labelMedium,
@@ -636,21 +747,18 @@ fun SessionSummaryCard(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("立即专项巩固这 ${missedWords.size} 个易错词")
+                            Text("专项巩固这 ${missedWords.size} 个易错词")
                         }
                     }
                 }
             }
 
             if (extraBatchActions.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     extraBatchActions.forEach { (label, act) ->
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = act,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
@@ -661,23 +769,16 @@ fun SessionSummaryCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (secondaryActionLabel != null && onSecondaryAction != null) {
-                    OutlinedButton(
-                        onClick = onSecondaryAction,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
+                    TextButton(onClick = onSecondaryAction, modifier = Modifier.weight(0.9f)) {
                         Text(secondaryActionLabel)
                     }
                 }
                 Button(
                     onClick = onPrimaryAction,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1.3f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1.4f),
                 ) {
                     Text(primaryActionLabel)
                 }
@@ -687,25 +788,11 @@ fun SessionSummaryCard(
 }
 
 @Composable
-private fun SummaryStatBox(
-    label: String,
-    value: String,
-    valueColor: Color,
-    modifier: Modifier = Modifier,
-) {
+private fun SummaryStatItem(label: String, value: String, valueColor: Color) {
     val palette = WordAppTheme.palette
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = palette.surfaceSubtle,
-        modifier = modifier,
-    ) {
-        Column(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(text = value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = valueColor)
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = palette.muted)
-        }
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = valueColor)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = palette.muted)
     }
 }
 
