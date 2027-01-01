@@ -92,6 +92,22 @@ export function AudioPlayerModal({
 
   const abortRef = useRef<AbortController | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const playbackOptsRef = useRef({
+    wordRepeats,
+    readChinese,
+    readExample,
+    pauseSec,
+    rate,
+    loop,
+  });
+  playbackOptsRef.current = {
+    wordRepeats,
+    readChinese,
+    readExample,
+    pauseSec,
+    rate,
+    loop,
+  };
 
   const activeBookName =
     books.find((b) => b.id === activeBookId)?.name ?? '当前词书';
@@ -196,40 +212,61 @@ export function AudioPlayerModal({
 
     const run = async () => {
       const speakText = card.pronunciations[0]?.speakText || card.word;
+      const repeats = playbackOptsRef.current.wordRepeats;
 
-      for (let i = 0; i < wordRepeats; i++) {
+      for (let i = 0; i < repeats; i++) {
         if (signal.aborted) return;
-        setStageLabel(`朗读单词 (${i + 1}/${wordRepeats})`);
-        await speakUtteranceAsync(speakText, settings.speechLang, rate, signal);
+        setStageLabel(`朗读单词 (${i + 1}/${repeats})`);
+        await speakUtteranceAsync(
+          speakText,
+          settings.speechLang,
+          playbackOptsRef.current.rate,
+          signal
+        );
         if (signal.aborted) return;
-        await abortableSleep(450, signal);
+        await abortableSleep(500, signal);
       }
 
-      if (readChinese && card.meaning) {
+      if (playbackOptsRef.current.readChinese && card.meaning) {
         if (signal.aborted) return;
         setStageLabel('朗读中文释义');
-        // Strip English POS abbreviations slightly for smoother Chinese TTS
-        const cleanZh = card.meaning.replace(/\b(?:n|v|vt|vi|adj|adv|prep|conj)\.\s*/gi, '');
-        await speakUtteranceAsync(cleanZh, 'zh-CN', Math.min(1.2, rate + 0.05), signal);
-        if (signal.aborted) return;
-        await abortableSleep(450, signal);
+        // Strip English POS abbreviations and normalize semicolons for natural Chinese phrasing
+        const cleanZh = card.meaning
+          .replace(/\b(?:n|v|vt|vi|adj|adv|prep|conj|pron|num|art|int)\.(?:\/(?:n|v|vt|vi|adj|adv)\.)?\s*/gi, '')
+          .replace(/[;；]+/g, '，')
+          .trim();
+        if (cleanZh) {
+          await speakUtteranceAsync(
+            cleanZh,
+            'zh-CN',
+            Math.min(1.15, playbackOptsRef.current.rate + 0.05),
+            signal
+          );
+          if (signal.aborted) return;
+          await abortableSleep(500, signal);
+        }
       }
 
       const firstEx = card.examples[0]?.en || card.example;
-      if (readExample && firstEx) {
+      if (playbackOptsRef.current.readExample && firstEx) {
         if (signal.aborted) return;
         setStageLabel('朗读语境例句');
-        await speakUtteranceAsync(firstEx, settings.speechLang, rate, signal);
+        await speakUtteranceAsync(
+          firstEx,
+          settings.speechLang,
+          playbackOptsRef.current.rate,
+          signal
+        );
         if (signal.aborted) return;
       }
 
       setStageLabel('记忆停顿中...');
-      await abortableSleep(Math.round(pauseSec * 1000), signal);
+      await abortableSleep(Math.round(playbackOptsRef.current.pauseSec * 1000), signal);
       if (signal.aborted) return;
 
       setCurrentIndex((idx) => {
         if (idx + 1 < playlist.length) return idx + 1;
-        if (loop) return 0;
+        if (playbackOptsRef.current.loop) return 0;
         setPlaying(false);
         setStageLabel('列表已全部播放完毕');
         return idx;
@@ -242,18 +279,7 @@ export function AudioPlayerModal({
       controller.abort();
       stopSpeaking();
     };
-  }, [
-    currentIndex,
-    loop,
-    pauseSec,
-    playing,
-    playlist,
-    rate,
-    readChinese,
-    readExample,
-    settings.speechLang,
-    wordRepeats,
-  ]);
+  }, [currentIndex, playing, playlist, settings.speechLang]);
 
   // Stop speech & keep-alive when closing
   useEffect(() => {

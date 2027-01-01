@@ -19,6 +19,8 @@ let runtimeConfig: SpeechRuntimeConfig = {
 let pendingSpeakTimer: number | null = null;
 let fallbackWatchdogTimer: number | null = null;
 let speakGeneration = 0;
+// Keep a strong module-level reference so Chromium/Edge GC never drops an active utterance mid-speech
+let activeUtterance: SpeechSynthesisUtterance | null = null;
 
 /**
  * Sync user speech & Bluetooth settings into the global speech module
@@ -371,6 +373,12 @@ function clearTimers() {
 export function stopSpeaking(): void {
   speakGeneration++;
   clearTimers();
+  if (activeUtterance) {
+    activeUtterance.onstart = null;
+    activeUtterance.onend = null;
+    activeUtterance.onerror = null;
+    activeUtterance = null;
+  }
   if (!isSpeechSupported()) return;
   try {
     const synth = window.speechSynthesis;
@@ -477,31 +485,52 @@ export function speakWord(
       if (chosen) {
         utterance.voice = chosen;
       }
+      activeUtterance = utterance;
 
       // If a non-local voice stalls or errors (e.g. offline/captive WiFi), fall back to best local voice
       if (chosen && !chosen.localService && !forceLocalOnly) {
-        let started = false;
+        let handled = false;
         const triggerFallback = () => {
-          if (started || gen !== speakGeneration) return;
-          started = true;
+          if (handled || gen !== speakGeneration) return;
+          handled = true;
           clearTimers();
+          // Detach listeners BEFORE cancelling so cancel's 'interrupted' error never double-triggers
+          utterance.onstart = null;
+          utterance.onend = null;
+          utterance.onerror = null;
           try {
             synth.cancel();
           } catch {
             // Ignore
           }
-          window.setTimeout(() => doSpeak(true), 45);
+          window.setTimeout(() => doSpeak(true), 60);
         };
 
         utterance.onstart = () => {
-          started = true;
+          handled = true;
           if (fallbackWatchdogTimer !== null) {
             window.clearTimeout(fallbackWatchdogTimer);
             fallbackWatchdogTimer = null;
           }
         };
-        utterance.onerror = triggerFallback;
-        fallbackWatchdogTimer = window.setTimeout(triggerFallback, 950);
+        utterance.onend = () => {
+          handled = true;
+          if (activeUtterance === utterance) activeUtterance = null;
+        };
+        utterance.onerror = (ev) => {
+          // Ignore intentional cancellations
+          if (ev.error === 'canceled' || ev.error === 'interrupted') return;
+          triggerFallback();
+        };
+        fallbackWatchdogTimer = window.setTimeout(() => {
+          if (!handled && !synth.speaking) {
+            triggerFallback();
+          }
+        }, 2600);
+      } else {
+        utterance.onend = () => {
+          if (activeUtterance === utterance) activeUtterance = null;
+        };
       }
 
       synth.speak(utterance);
@@ -548,8 +577,11 @@ export function speakChinese(text: string, rate: number = 1.0): boolean {
 }
 
 /**
- * Promise-based speech helper for sequential Walkman audio playback,
- * with Bluetooth keep-alive warmup, offline fallback, and safety timeout.
+ * Promise-based speech helper for sequential Walkman audio playback.
+ * - Holds a strong utterance reference (prevents Chromium GC cutting speech short)
+ * - Detaches handlers before fallback cancel (prevents double-fallback / early resolve)
+ * - Never resolves while speechSynthesis.speaking is still true
+ * - Recovers gracefully if a browser misses the onend event after speech finishes
  */
 export function speakUtteranceAsync(
   text: string,
@@ -564,6 +596,8 @@ export function speakUtteranceAsync(
       return;
     }
 
+    const synth = window.speechSynthesis;
+    const safeRate = Math.max(0.6, Math.min(1.5, rate));
     const wasWarm = ensureAudioKeepAlive(runtimeConfig.bluetoothKeepAlive);
     const preRollMs =
       runtimeConfig.bluetoothKeepAlive && !wasWarm
@@ -571,90 +605,217 @@ export function speakUtteranceAsync(
         : 0;
 
     let settled = false;
+    let currentUtt: SpeechSynthesisUtterance | null = null;
     let startTimer: number | null = null;
     let fallbackTimer: number | null = null;
-    let safetyTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let tailTimer: number | null = null;
+    let hardCeilingTimer: number | null = null;
 
-    const cleanup = () => {
-      if (startTimer !== null) window.clearTimeout(startTimer);
-      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
-      if (safetyTimer !== null) window.clearTimeout(safetyTimer);
-      signal?.removeEventListener('abort', onAbort);
+    const clearAllLocalTimers = () => {
+      if (startTimer !== null) {
+        window.clearTimeout(startTimer);
+        startTimer = null;
+      }
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (tailTimer !== null) {
+        window.clearTimeout(tailTimer);
+        tailTimer = null;
+      }
+      if (hardCeilingTimer !== null) {
+        window.clearTimeout(hardCeilingTimer);
+        hardCeilingTimer = null;
+      }
     };
 
-    const finish = () => {
+    const detachUtt = () => {
+      if (currentUtt) {
+        currentUtt.onstart = null;
+        currentUtt.onend = null;
+        currentUtt.onerror = null;
+        if (activeUtterance === currentUtt) {
+          activeUtterance = null;
+        }
+        currentUtt = null;
+      }
+    };
+
+    const finish = (withTailMs: number = 0) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      resolve();
+      clearAllLocalTimers();
+      detachUtt();
+      signal?.removeEventListener('abort', onAbort);
+      if (withTailMs > 0 && !signal?.aborted) {
+        tailTimer = window.setTimeout(() => {
+          tailTimer = null;
+          resolve();
+        }, withTailMs);
+      } else {
+        resolve();
+      }
     };
 
     const onAbort = () => {
+      detachUtt();
       stopSpeaking();
-      finish();
+      finish(0);
     };
-
-    const estimatedMs = Math.max(5000, Math.min(22_000, trimmed.length * 165)) + preRollMs;
-    safetyTimer = window.setTimeout(finish, estimatedMs);
 
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    // Generous hard upper bound (only triggers if browser audio subsystem truly locks up)
+    const perCharMs = lang === 'zh-CN' ? 420 : 145;
+    const expectedSpeakMs = Math.round((trimmed.length * perCharMs) / safeRate);
+    const hardCeilingMs = Math.max(15_000, Math.min(45_000, expectedSpeakMs + 9000)) + preRollMs;
+    hardCeilingTimer = window.setTimeout(() => finish(0), hardCeilingMs);
+
     const launch = (forceLocalOnly: boolean) => {
       if (settled || signal?.aborted) return;
-      try {
-        const synth = window.speechSynthesis;
-        if (synth.speaking || synth.pending) {
-          synth.cancel();
-        }
-        const voices = getAvailableVoices();
-        const chosen =
-          lang === 'zh-CN'
-            ? pickChineseVoice(voices)
-            : pickBestVoice(voices, lang, {
-                preferredVoiceURI: forceLocalOnly ? '' : runtimeConfig.voiceURI,
-                localOnly: forceLocalOnly,
-              });
 
-        const utterance = new SpeechSynthesisUtterance(trimmed);
-        utterance.lang = chosen?.lang || lang;
-        utterance.rate = Math.max(0.6, Math.min(1.5, rate));
-        if (chosen) utterance.voice = chosen;
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
 
-        let started = false;
-        utterance.onstart = () => {
-          started = true;
-          if (fallbackTimer !== null) {
-            window.clearTimeout(fallbackTimer);
-            fallbackTimer = null;
-          }
-        };
-        utterance.onend = finish;
-        utterance.onerror = () => {
-          if (!started && chosen && !chosen.localService && !forceLocalOnly) {
-            window.setTimeout(() => launch(true), 45);
-          } else {
-            finish();
-          }
-        };
+      const startPlayback = () => {
+        if (settled || signal?.aborted) return;
+        try {
+          const voices = getAvailableVoices();
+          const chosen =
+            lang === 'zh-CN'
+              ? pickChineseVoice(voices)
+              : pickBestVoice(voices, lang, {
+                  preferredVoiceURI: forceLocalOnly ? '' : runtimeConfig.voiceURI,
+                  localOnly: forceLocalOnly,
+                });
 
-        if (chosen && !chosen.localService && !forceLocalOnly) {
-          fallbackTimer = window.setTimeout(() => {
-            if (!started && !settled && !signal?.aborted) {
-              try {
-                synth.cancel();
-              } catch {
-                // Ignore
-              }
-              window.setTimeout(() => launch(true), 45);
+          const utterance = new SpeechSynthesisUtterance(trimmed);
+          utterance.lang = chosen?.lang || lang;
+          utterance.rate = safeRate;
+          if (chosen) utterance.voice = chosen;
+
+          currentUtt = utterance;
+          activeUtterance = utterance;
+
+          let hasStarted = false;
+          let seenSpeaking = false;
+          let silentTicksAfterSpeaking = 0;
+          let fallingBack = false;
+          const launchedAt = Date.now();
+
+          const triggerLocalFallback = () => {
+            if (fallingBack || settled || signal?.aborted) return;
+            fallingBack = true;
+            if (fallbackTimer !== null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
             }
-          }, 950);
-        }
+            if (pollTimer !== null) {
+              window.clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            // Detach BEFORE cancelling so cancel's error event never calls finish()!
+            detachUtt();
+            try {
+              synth.cancel();
+            } catch {
+              // Ignore
+            }
+            startTimer = window.setTimeout(() => launch(true), 70);
+          };
 
-        synth.speak(utterance);
-      } catch {
-        finish();
+          utterance.onstart = () => {
+            hasStarted = true;
+            seenSpeaking = true;
+            if (fallbackTimer !== null) {
+              window.clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+          };
+
+          utterance.onend = () => {
+            if (fallingBack) return;
+            // Small tail buffer so Bluetooth/Edge drains the last phoneme cleanly
+            finish(160);
+          };
+
+          utterance.onerror = (ev) => {
+            if (fallingBack || settled || signal?.aborted) return;
+            if (ev.error === 'canceled' || ev.error === 'interrupted') {
+              return;
+            }
+            if (!hasStarted && chosen && !chosen.localService && !forceLocalOnly) {
+              triggerLocalFallback();
+            } else {
+              finish(0);
+            }
+          };
+
+          // Remote/Natural cloud voice connection watchdog (generous 2800ms)
+          if (chosen && !chosen.localService && !forceLocalOnly) {
+            fallbackTimer = window.setTimeout(() => {
+              if (!hasStarted && !synth.speaking && !settled && !signal?.aborted) {
+                triggerLocalFallback();
+              }
+            }, 2800);
+          }
+
+          // Heartbeat monitor: ONLY resolves if speech actually finished and onend was dropped,
+          // OR if a local voice completely failed to start after 4s. NEVER interrupts active speech!
+          pollTimer = window.setInterval(() => {
+            if (settled || fallingBack || signal?.aborted) return;
+            if (synth.speaking) {
+              hasStarted = true;
+              seenSpeaking = true;
+              silentTicksAfterSpeaking = 0;
+              return;
+            }
+            if (seenSpeaking && !synth.pending) {
+              silentTicksAfterSpeaking++;
+              // Wait 4 consecutive silent checks (~800ms) in case of brief mid-sentence pause
+              if (silentTicksAfterSpeaking >= 4) {
+                finish(120);
+              }
+            } else if (!hasStarted && !synth.pending && Date.now() - launchedAt > 4200) {
+              if (chosen && !chosen.localService && !forceLocalOnly) {
+                triggerLocalFallback();
+              } else {
+                finish(0);
+              }
+            }
+          }, 200);
+
+          synth.speak(utterance);
+        } catch {
+          finish(0);
+        }
+      };
+
+      const needsCancel = synth.speaking || synth.pending;
+      if (needsCancel) {
+        detachUtt();
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore
+        }
+        startTimer = window.setTimeout(startPlayback, 65);
+      } else {
+        startPlayback();
       }
     };
 
