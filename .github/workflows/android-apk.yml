@@ -65,10 +65,30 @@ jobs:
           echo "Verified: 100% offline Android app (zero INTERNET permission, zero runtime URLs)."
 
       - name: Run Unit Tests
-        run: gradle testDebugUnitTest --stacktrace
+        run: |
+          set +e
+          gradle testDebugUnitTest --no-daemon --stacktrace > build_test.log 2>&1
+          RC=$?
+          cat build_test.log
+          if [ $RC -ne 0 ]; then
+            grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed|FAILED|AssertionError|Unresolved|mismatch|Exception:|error:" build_test.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
 
       - name: Build Signed Installable Offline APK
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set +e
+          gradle assembleRelease --no-daemon --stacktrace > build_apk.log 2>&1
+          RC=$?
+          cat build_apk.log
+          if [ $RC -ne 0 ]; then
+            grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed|error:" build_apk.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit $RC
+          fi
 
       - name: Prepare Release APK Artifacts
         run: |
