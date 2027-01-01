@@ -6,10 +6,11 @@ package com.beizeng.wordapp.audio
  *
  * Crucially:
  * 1. Converts ASCII `r` -> `ɹ` (U+0279 American approximant) and `g` -> `ɡ` (U+0261).
- * 2. Converts `ər` -> `ɚ`, `ɜːr` -> `ɜːɹ`, `e` (not `eɪ`) -> `ɛ`.
- * 3. Moves primary/secondary stress marks (`ˈ` / `ˌ`) from syllable onset to right
- *    before the stressed syllable's nucleus vowel (e.g. `ˈrekərd` -> `ɹˈɛkɚd`,
- *    `rɪˈkɔːrd` -> `ɹɪkˈɔːɹd`) — matching eSpeak-NG's exact Piper training convention!
+ * 2. Distinguishes stressed `ˈɝ` -> `ˈɜːɹ` vs unstressed `ɝ` -> `ɚ` (so words like
+ *    `lecture` /ˈlɛktʃɝ/ stay natural `lˈɛktʃɚ` instead of stretched `ɜːɹ`).
+ * 3. Preserves native dark-L `ɫ` (supported directly by Piper's phoneme_id_map).
+ * 4. Relocates primary/secondary stress marks (`ˈ` / `ˌ`) immediately before the
+ *    stressed syllable's nucleus vowel (`ˈrekərd` -> `ɹˈɛkɚd`, `rɪˈkɔːrd` -> `ɹɪkˈɔːɹd`).
  */
 object IpaToPiperMapper {
 
@@ -26,26 +27,19 @@ object IpaToPiperMapper {
             .replace("/", "")
             .replace("[", "")
             .replace("]", "")
-            .replace("\u0361", "") // combining double inverted breve tie-bar
+            .replace("\u0361", "")
             .replace("\u035C", "")
             .replace("'", "ˈ")
-            .replace("ː", "ː")
 
-        // Normalize ASCII g -> IPA ɡ
+        // Normalize ASCII g -> IPA ɡ and common textbook/UK equivalents
         s = s.replace('g', 'ɡ')
-
-        // Normalize rhotic & UK diphthongs into American eSpeak-NG equivalents
-        s = s
             .replace("ɜːr", "ɜːɹ")
             .replace("ɜr", "ɜːɹ")
-            .replace("ɝː", "ɜːɹ")
-            .replace("ɝ", "ɜːɹ")
             .replace("ər", "ɚ")
             .replace("əɹ", "ɚ")
             .replace("əʊ", "oʊ")
             .replace("ɒ", "ɑː")
             .replace("r", "ɹ")
-            .replace("ɫ", "l")
 
         // Replace textbook 'e' with 'ɛ' unless it starts the diphthong 'eɪ'
         val sb = StringBuilder(s.length)
@@ -60,7 +54,21 @@ object IpaToPiperMapper {
             i++
         }
 
-        return relocateStressBeforeVowel(sb.toString())
+        // Collapse duplicate spaces and clean space before punctuation
+        val collapsed = sb.toString()
+            .replace(Regex("\\s+([.,!?;:])"), "$1")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+
+        // First relocate stress marks right before the nucleus vowel, THEN distinguish
+        // stressed ˈɝ (first -> fˈɜːɹst) vs unstressed ɝ (lecture -> lˈɛktʃɚ)
+        return relocateStressBeforeVowel(collapsed)
+            .replace("ˈɝː", "ˈɜːɹ")
+            .replace("ˈɝ", "ˈɜːɹ")
+            .replace("ˌɝː", "ˌɜːɹ")
+            .replace("ˌɝ", "ˌɜːɹ")
+            .replace("ɝː", "ɚ")
+            .replace("ɝ", "ɚ")
     }
 
     /**
@@ -74,13 +82,18 @@ object IpaToPiperMapper {
         while (i < ipa.length) {
             val ch = ipa[i]
             if (ch == 'ˈ' || ch == 'ˌ') {
-                // Scan forward through onset consonants (at most 3 chars) until we hit a vowel
                 var j = i + 1
-                while (j < ipa.length && j - i <= 4 && ipa[j] !in vowelNucleusChars && ipa[j] != ' ' && ipa[j] != 'ˈ' && ipa[j] != 'ˌ') {
+                while (
+                    j < ipa.length &&
+                    j - i <= 4 &&
+                    ipa[j] !in vowelNucleusChars &&
+                    ipa[j] != ' ' &&
+                    ipa[j] != 'ˈ' &&
+                    ipa[j] != 'ˌ'
+                ) {
                     j++
                 }
                 if (j < ipa.length && ipa[j] in vowelNucleusChars) {
-                    // Emit onset consonants first, then stress mark, then continue at vowel
                     out.append(ipa, i + 1, j)
                     out.append(ch)
                     i = j

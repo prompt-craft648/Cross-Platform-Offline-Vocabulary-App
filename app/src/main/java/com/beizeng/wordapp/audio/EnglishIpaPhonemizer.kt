@@ -1,6 +1,7 @@
 package com.beizeng.wordapp.audio
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -12,9 +13,13 @@ import java.util.zip.GZIPInputStream
 /**
  * 100% offline English word & sentence to Piper-IPA phonemizer.
  *
- * Uses the bundled 126,000-word open-dict-data American English IPA lexicon (`assets/tts/en_us_ipa.tsv.gz`),
- * context-aware heteronym disambiguation (e.g. "keep a record" vs "to record"),
- * English inflection heuristics (-s/-ed/-ing/-ly), and a lightweight rule-based G2P fallback.
+ * Uses:
+ * 1. Natural connected-speech weak forms for English function words ("a" -> "ə", "to" -> "tə",
+ *    "the" -> "ðə", "of" -> "əv", "for" -> "fɚ", etc.) so sentences flow smoothly without
+ *    choppy word-by-word stress punching.
+ * 2. Context-aware heteronym disambiguation ("keep a record" vs "to record").
+ * 3. Bundled 126,000-word open-dict-data American English IPA lexicon (`assets/tts/en_us_ipa.tsv.gz`).
+ * 4. English inflection & lightweight rule-based G2P fallback.
  */
 class EnglishIpaPhonemizer(private val context: Context) {
 
@@ -22,6 +27,105 @@ class EnglishIpaPhonemizer(private val context: Context) {
 
     @Volatile
     private var lexicon: Map<String, String>? = null
+
+    /**
+     * Natural unstressed weak forms used inside multi-word sentences.
+     * Prevents isolated dictionary entries (e.g. a -> /ˈeɪ/, of -> /ˈəv/, the -> /ˈðə/)
+     * from creating choppy, staccato sentence rhythm in Piper VITS.
+     */
+    private val sentenceWeakForms = mapOf(
+        "a" to "ə",
+        "an" to "ən",
+        "the" to "ðə",
+        "to" to "tə",
+        "of" to "əv",
+        "for" to "fɚ",
+        "from" to "fɹəm",
+        "and" to "ənd",
+        "or" to "ɚ",
+        "but" to "bət",
+        "in" to "ɪn",
+        "on" to "ɑn",
+        "at" to "ət",
+        "by" to "baɪ",
+        "with" to "wɪð",
+        "as" to "əz",
+        "is" to "ɪz",
+        "are" to "ɑɹ",
+        "am" to "əm",
+        "was" to "wəz",
+        "were" to "wɚ",
+        "be" to "bi",
+        "been" to "bɪn",
+        "have" to "həv",
+        "has" to "həz",
+        "had" to "həd",
+        "do" to "du",
+        "does" to "dəz",
+        "did" to "dɪd",
+        "will" to "wɪl",
+        "would" to "wʊd",
+        "can" to "kən",
+        "could" to "kʊd",
+        "should" to "ʃʊd",
+        "shall" to "ʃəl",
+        "may" to "meɪ",
+        "might" to "maɪt",
+        "must" to "məst",
+        "that" to "ðət",
+        "this" to "ðɪs",
+        "these" to "ðiːz",
+        "those" to "ðoʊz",
+        "it" to "ɪt",
+        "its" to "ɪts",
+        "he" to "hi",
+        "him" to "hɪm",
+        "his" to "hɪz",
+        "she" to "ʃi",
+        "her" to "hɚ",
+        "we" to "wi",
+        "us" to "əs",
+        "our" to "aʊɚ",
+        "they" to "ðeɪ",
+        "them" to "ðəm",
+        "their" to "ðɛɹ",
+        "you" to "ju",
+        "your" to "jɚ",
+        "my" to "maɪ",
+        "me" to "mi",
+        "i" to "aɪ",
+        "so" to "soʊ",
+        "if" to "ɪf",
+        "than" to "ðən",
+        "then" to "ðɛn",
+        "who" to "hu",
+        "whom" to "hum",
+        "whose" to "huz",
+        "which" to "wɪtʃ",
+        "what" to "wʌt",
+        "when" to "wɛn",
+        "where" to "wɛɹ",
+        "how" to "haʊ",
+        "into" to "ɪntə",
+        "onto" to "ɑntə",
+        "upon" to "əpˈɑn",
+        "about" to "əbˈaʊt",
+        "there" to "ðɛɹ",
+        "some" to "səm",
+        "any" to "ɛni",
+        "all" to "ɔːl",
+        "each" to "iːtʃ",
+        "more" to "mɔːɹ",
+        "most" to "moʊst",
+        "not" to "nɑt",
+        "no" to "noʊ",
+        "up" to "ʌp",
+        "out" to "aʊt",
+        "off" to "ɔːf",
+        "over" to "oʊvɚ",
+        "under" to "ʌndɚ",
+        "through" to "θɹu",
+    )
 
     private val verbCues = setOf(
         "to", "will", "would", "can", "could", "should", "must", "may", "might",
@@ -35,7 +139,6 @@ class EnglishIpaPhonemizer(private val context: Context) {
         "at", "for", "in", "on", "of", "new", "parking", "school", "work", "daily"
     )
 
-    // Explicit context-sensitive heteronyms: word -> Pair(noun/adj IPA, verb IPA)
     private val heteronyms = mapOf(
         "record" to ("ˈrekərd" to "rɪˈkɔːrd"),
         "present" to ("ˈpreznt" to "prɪˈzent"),
@@ -65,28 +168,39 @@ class EnglishIpaPhonemizer(private val context: Context) {
 
     private fun loadBundledLexicon(): Map<String, String> {
         val map = HashMap<String, String>(130_000)
-        try {
-            context.assets.open("tts/en_us_ipa.tsv.gz").use { raw ->
-                GZIPInputStream(raw).use { gz ->
-                    BufferedReader(InputStreamReader(gz, Charsets.UTF_8)).useLines { lines ->
-                        for (line in lines) {
-                            val tab = line.indexOf('\t')
-                            if (tab <= 0) continue
-                            val word = line.substring(0, tab).trim().lowercase()
-                            var ipa = line.substring(tab + 1).trim()
-                            // Some entries list multiple pronunciations separated by comma; keep the first
-                            val comma = ipa.indexOf(',')
-                            if (comma > 0) ipa = ipa.substring(0, comma).trim()
-                            if (word.isNotEmpty() && ipa.isNotEmpty()) {
-                                map[word] = ipa
-                            }
-                        }
+        val t0 = System.currentTimeMillis()
+        fun parseStream(reader: BufferedReader) {
+            reader.useLines { lines ->
+                for (line in lines) {
+                    val tab = line.indexOf('\t')
+                    if (tab <= 0) continue
+                    val word = line.substring(0, tab).trim().lowercase()
+                    var ipa = line.substring(tab + 1).trim()
+                    val comma = ipa.indexOf(',')
+                    if (comma > 0) ipa = ipa.substring(0, comma).trim()
+                    if (word.isNotEmpty() && ipa.isNotEmpty()) {
+                        map[word] = ipa
                     }
                 }
             }
-        } catch (_: Exception) {
-            // Lexicon asset absent (e.g. unit tests or minimal debug build); fallback rules still work
         }
+        // Android AAPT2 strips .gz from assets/*.gz at APK build time, storing plain tts/en_us_ipa.tsv
+        try {
+            context.assets.open("tts/en_us_ipa.tsv").use { raw ->
+                BufferedReader(InputStreamReader(raw, Charsets.UTF_8)).use { parseStream(it) }
+            }
+        } catch (_: Exception) {
+            try {
+                context.assets.open("tts/en_us_ipa.tsv.gz").use { raw ->
+                    GZIPInputStream(raw).use { gz ->
+                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8)).use { parseStream(it) }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("PiperTTS", "US IPA lexicon asset not found: ${e.message}")
+            }
+        }
+        Log.i("PiperTTS", "Loaded US IPA lexicon: ${map.size} words in ${System.currentTimeMillis() - t0}ms")
         return map
     }
 
@@ -101,10 +215,14 @@ class EnglishIpaPhonemizer(private val context: Context) {
         val tokens = tokenRegex.findAll(sentence).map { it.value }.toList()
         if (tokens.isEmpty()) return ""
 
+        val wordTokenCount = tokens.count { it.length > 1 || it[0].isLetterOrDigit() }
+        val isMultiWord = wordTokenCount >= 2
+
         val out = StringBuilder()
         var prevWord = ""
 
-        for (tok in tokens) {
+        for (i in tokens.indices) {
+            val tok = tokens[i]
             if (tok.length == 1 && tok[0] in ".,!?;:-—–") {
                 val p = when (tok[0]) {
                     '—', '–' -> ','
@@ -117,14 +235,15 @@ class EnglishIpaPhonemizer(private val context: Context) {
 
             if (tok.all { it.isDigit() }) {
                 val numIpa = numberToWords(tok).split(' ')
-                    .joinToString(" ") { lookupWordIpa(it, dict, "") }
+                    .joinToString(" ") { lookupWordIpa(it, dict, "", isMultiWord, null) }
                 if (out.isNotEmpty() && out.last() != ' ') out.append(' ')
                 out.append(numIpa)
                 prevWord = tok
                 continue
             }
 
-            val ipa = lookupWordIpa(tok, dict, prevWord)
+            val nextWord = tokens.getOrNull(i + 1)?.lowercase()?.takeIf { it.firstOrNull()?.isLetter() == true }
+            val ipa = lookupWordIpa(tok, dict, prevWord, isMultiWord, nextWord)
             if (ipa.isNotEmpty()) {
                 if (out.isNotEmpty() && out.last() != ' ') out.append(' ')
                 out.append(ipa)
@@ -135,10 +254,24 @@ class EnglishIpaPhonemizer(private val context: Context) {
         return IpaToPiperMapper.normalizeToPiperIpa(out.toString())
     }
 
-    private fun lookupWordIpa(rawWord: String, dict: Map<String, String>, prevWord: String): String {
+    private fun lookupWordIpa(
+        rawWord: String,
+        dict: Map<String, String>,
+        prevWord: String,
+        isMultiWord: Boolean,
+        nextWord: String?,
+    ): String {
         val w = rawWord.lowercase().replace('’', '\'')
 
-        // Check heteronym context first
+        // Use natural connected-speech weak forms inside sentences
+        if (isMultiWord) {
+            if (w == "the" && nextWord != null && nextWord.firstOrNull()?.let { it in "aeiou" } == true) {
+                return "ði"
+            }
+            sentenceWeakForms[w]?.let { return it }
+        }
+
+        // Context-aware heteronym disambiguation
         heteronyms[w]?.let { (nounIpa, verbIpa) ->
             return when {
                 prevWord in verbCues -> verbIpa
@@ -149,13 +282,10 @@ class EnglishIpaPhonemizer(private val context: Context) {
 
         dict[w]?.let { return it }
 
-        // Possessive 's
         if (w.endsWith("'s") && w.length > 3) {
             val base = w.dropLast(2)
             dict[base]?.let { return "${it}z" }
         }
-
-        // Common English inflections if base form exists in lexicon
         if (w.endsWith("ies") && w.length > 4) {
             dict[w.dropLast(3) + "y"]?.let { return "${it}z" }
         }
@@ -177,7 +307,6 @@ class EnglishIpaPhonemizer(private val context: Context) {
             dict[w.dropLast(2)]?.let { return "${it}li" }
         }
 
-        // Lightweight English rule-based G2P fallback for rare/unlisted words
         return fallbackRuleG2p(w)
     }
 

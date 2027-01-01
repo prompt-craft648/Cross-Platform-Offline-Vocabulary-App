@@ -269,7 +269,11 @@ class WordRepository(
         }
 
         if (toUpsert.isNotEmpty()) {
-            dao.upsertWords(toUpsert)
+            db.withTransaction {
+                toUpsert.chunked(400).forEach { chunk ->
+                    dao.upsertWords(chunk)
+                }
+            }
         }
         settingsRepo.updateSettings { it.copy(activeBookId = bookId) }
         Triple(added, updated, skipped)

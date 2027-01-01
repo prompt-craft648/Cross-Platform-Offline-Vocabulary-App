@@ -1,7 +1,11 @@
 package com.beizeng.wordapp.ui.components
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -679,41 +683,81 @@ fun ImportDialog(
 ) {
     val palette = WordAppTheme.palette
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
-    var rawText by remember { mutableStateOf("") }
+    var pastedText by remember { mutableStateOf("") }
+    var fileText by remember { mutableStateOf<String?>(null) }
     var fileName by remember { mutableStateOf<String?>(null) }
-    var createNewBook by remember { mutableStateOf(books.isEmpty()) }
+    var isParsing by remember { mutableStateOf(false) }
+    var isImporting by remember { mutableStateOf(false) }
+    var parsed by remember { mutableStateOf<com.beizeng.wordapp.core.ParseResult?>(null) }
+    var looksLikeFullBackup by remember { mutableStateOf(false) }
+
+    var createNewBook by remember { mutableStateOf(true) }
     var selectedBookId by remember { mutableStateOf(activeBookId ?: books.firstOrNull()?.id) }
     var newBookName by remember { mutableStateOf("") }
     var overwriteDuplicates by remember { mutableStateOf(false) }
 
+    val activeSourceText = fileText ?: pastedText
+
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull()?.let { bytes ->
-                rawText = WordbookParser.decodeSmart(bytes)
-                val seg = uri.lastPathSegment?.substringAfterLast('/')
-                fileName = seg
-                if (newBookName.isBlank() && !seg.isNullOrBlank()) {
-                    newBookName = seg.substringBeforeLast('.')
+            isParsing = true
+            scope.launch {
+                val resolvedName = withContext(Dispatchers.IO) {
+                    var display: String? = null
+                    runCatching {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) display = c.getString(0)
+                        }
+                    }
+                    display ?: uri.lastPathSegment?.substringAfterLast('/')
+                }
+                val decoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull()?.let { WordbookParser.decodeSmart(it) }
+                }
+                if (decoded != null) {
+                    fileText = decoded
+                    fileName = resolvedName
+                    createNewBook = true
+                    if (!resolvedName.isNullOrBlank()) {
+                        newBookName = resolvedName.substringBeforeLast('.')
+                    }
+                } else {
+                    isParsing = false
                 }
             }
         }
     }
 
-    val looksLikeFullBackup = remember(rawText) {
-        val t = rawText.trim()
-        t.startsWith("{") && t.contains("\"books\"") && t.contains("\"dailyLogs\"")
-    }
-
-    val parsed = remember(rawText, fileName, looksLikeFullBackup) {
-        if (looksLikeFullBackup || rawText.isBlank()) null
-        else WordbookParser.parseContent(rawText, fileName)
+    LaunchedEffect(activeSourceText, fileName) {
+        if (activeSourceText.isBlank()) {
+            looksLikeFullBackup = false
+            parsed = null
+            isParsing = false
+            return@LaunchedEffect
+        }
+        isParsing = true
+        val (isBackup, result) = withContext(Dispatchers.Default) {
+            val head = activeSourceText.take(2048).trimStart()
+            val backup = head.startsWith("{") &&
+                activeSourceText.contains("\"books\"") &&
+                activeSourceText.contains("\"dailyLogs\"")
+            if (backup) {
+                true to null
+            } else {
+                false to WordbookParser.parseContent(activeSourceText, fileName)
+            }
+        }
+        looksLikeFullBackup = isBackup
+        parsed = result
+        isParsing = false
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isImporting) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
@@ -731,7 +775,7 @@ fun ImportDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("导入本地词书 / 备份", style = MaterialTheme.typography.titleLarge, color = palette.text)
-                    IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
+                    IconButton(enabled = !isImporting, onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
                 }
 
                 Column(
@@ -741,6 +785,7 @@ fun ImportDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     OutlinedButton(
+                        enabled = !isImporting,
                         onClick = { filePicker.launch(arrayOf("text/*", "application/json", "*/*")) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -750,18 +795,52 @@ fun ImportDialog(
                         Text(fileName?.let { "已选文件：$it（点此更换）" } ?: "从手机选择 CSV / TSV / TXT / JSON 文件")
                     }
 
-                    OutlinedTextField(
-                        value = rawText,
-                        onValueChange = { rawText = it },
-                        label = { Text("或直接粘贴词表内容（支持中英文、Tab、逗号、竖线或 JSON）") },
-                        placeholder = { Text("abandon\t/əˈbændən/\tv. 放弃；抛弃\nresilient, /rɪˈzɪljənt/, adj. 有韧性的") },
-                        minLines = 5,
-                        maxLines = 8,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (fileText != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.learnSoft,
+                            border = BorderStroke(1.dp, palette.learn.copy(alpha = 0.3f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "已加载本地大文件（后台高速解析，不卡界面）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.learn,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { fileText = null; fileName = null }) {
+                                    Text("清除")
+                                }
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = pastedText,
+                            onValueChange = { pastedText = it },
+                            label = { Text("或直接粘贴词表内容（支持 Tab、逗号、竖线或 JSON）") },
+                            placeholder = { Text("abandon\t/əˈbændən/\tv. 放弃；抛弃\nresilient, /rɪˈzɪljənt/, adj. 有韧性的") },
+                            minLines = 4,
+                            maxLines = 7,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
 
-                    if (looksLikeFullBackup) {
+                    if (isParsing) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("正在后台解析词表...", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
+                        }
+                    } else if (looksLikeFullBackup) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = palette.reviewSoft,
@@ -774,7 +853,6 @@ fun ImportDialog(
                             }
                         }
                     } else {
-                        // Target book choice
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = createNewBook,
@@ -795,7 +873,7 @@ fun ImportDialog(
                                 value = newBookName,
                                 onValueChange = { newBookName = it },
                                 label = { Text("新词书名称") },
-                                placeholder = { Text("例如：考研核心高频 500 词") },
+                                placeholder = { Text("例如：考研英语核心词汇") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth(),
@@ -821,7 +899,8 @@ fun ImportDialog(
                             Switch(checked = overwriteDuplicates, onCheckedChange = { overwriteDuplicates = it })
                         }
 
-                        if (parsed != null) {
+                        val p = parsed
+                        if (p != null) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = palette.surfaceSubtle,
@@ -829,12 +908,12 @@ fun ImportDialog(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        text = "解析预览：成功识别 ${parsed.entries.size} 词" +
-                                            if (parsed.skippedCount > 0) "（忽略无效行 ${parsed.skippedCount}）" else "",
+                                        text = "解析预览：成功识别 ${p.entries.size} 词" +
+                                            if (p.skippedCount > 0) "（忽略无效行 ${p.skippedCount}）" else "",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = if (parsed.entries.isNotEmpty()) palette.ok else palette.warn,
+                                        color = if (p.entries.isNotEmpty()) palette.ok else palette.warn,
                                     )
-                                    parsed.entries.take(5).forEach { e ->
+                                    p.entries.take(5).forEach { e ->
                                         Text(
                                             text = "• ${e.word}  ${e.phonetic}  —  ${e.meaning}",
                                             style = MaterialTheme.typography.bodySmall,
@@ -854,6 +933,7 @@ fun ImportDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
+                        enabled = !isImporting,
                         onClick = onDismiss,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f),
@@ -861,15 +941,20 @@ fun ImportDialog(
 
                     if (looksLikeFullBackup) {
                         Button(
-                            onClick = { onRestoreBackup(rawText) },
+                            enabled = !isParsing && !isImporting,
+                            onClick = {
+                                isImporting = true
+                                onRestoreBackup(activeSourceText)
+                            },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1.5f),
-                        ) { Text("一键恢复完整备份") }
+                        ) { Text(if (isImporting) "正在恢复..." else "一键恢复完整备份") }
                     } else {
                         Button(
-                            enabled = (parsed?.entries?.isNotEmpty() == true),
+                            enabled = !isParsing && !isImporting && (parsed?.entries?.isNotEmpty() == true),
                             onClick = {
                                 val list = parsed?.entries ?: return@Button
+                                isImporting = true
                                 onImportWords(
                                     if (createNewBook) null else selectedBookId,
                                     if (createNewBook) newBookName else null,
@@ -879,7 +964,7 @@ fun ImportDialog(
                             },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1.5f),
-                        ) { Text("确认导入 ${parsed?.entries?.size ?: 0} 词") }
+                        ) { Text(if (isImporting) "正在写入词库..." else "确认导入 ${parsed?.entries?.size ?: 0} 词") }
                     }
                 }
             }

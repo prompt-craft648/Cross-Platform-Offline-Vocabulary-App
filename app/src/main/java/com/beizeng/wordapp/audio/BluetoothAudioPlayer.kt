@@ -8,6 +8,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.util.Log
 import kotlinx.coroutines.*
 import kotlin.math.PI
 import kotlin.math.sin
@@ -181,7 +182,16 @@ class BluetoothAudioPlayer(context: Context) {
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
+        ).coerceAtLeast(8192)
+
+        // Generous 0.6s hardware ring buffer prevents stuttering/underruns on sentences
+        val totalBytes = padded.size * 2
+        val targetBufBytes = maxOf(minBuf * 4, sampleRate * 2 * 3 / 5)
+
+        // For short/medium clips (<= 10 seconds, ~440KB), MODE_STATIC writes the ENTIRE PCM
+        // into native AudioFlinger shared memory before playback -> ZERO stream underruns!
+        val useStatic = totalBytes <= sampleRate * 2 * 10
+        val bufBytes = if (useStatic) maxOf(totalBytes, minBuf) else targetBufBytes
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(audioAttributes)
@@ -192,25 +202,50 @@ class BluetoothAudioPlayer(context: Context) {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(bufBytes)
+            .setTransferMode(if (useStatic) AudioTrack.MODE_STATIC else AudioTrack.MODE_STREAM)
             .build()
 
         activeTrack = track
         try {
-            track.play()
-            var offset = 0
-            val chunkSize = 2048
-            while (offset < padded.size && currentCoroutineContext().isActive) {
-                val count = minOf(chunkSize, padded.size - offset)
-                val written = track.write(padded, offset, count, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
+            if (useStatic) {
+                track.write(padded, 0, padded.size)
+                track.play()
+                val expectedMs = (padded.size.toLong() * 1000L) / sampleRate
+                val deadline = System.currentTimeMillis() + expectedMs + 450L
+                while (currentCoroutineContext().isActive && System.currentTimeMillis() < deadline) {
+                    val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
+                    if (head >= padded.size - 128) break
+                    delay(30L)
+                }
+            } else {
+                // Pre-fill ring buffer BEFORE calling play() so first frames never underrun
+                val prefillSamples = minOf(padded.size, bufBytes / 2)
+                var offset = 0
+                if (prefillSamples > 0) {
+                    val w = track.write(padded, 0, prefillSamples, AudioTrack.WRITE_BLOCKING)
+                    if (w > 0) offset += w
+                }
+                track.play()
+                val chunkSize = 4096
+                while (offset < padded.size && currentCoroutineContext().isActive) {
+                    val count = minOf(chunkSize, padded.size - offset)
+                    val written = track.write(padded, offset, count, AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) break
+                    offset += written
+                }
+                if (currentCoroutineContext().isActive) {
+                    val deadline = System.currentTimeMillis() + 1200L
+                    while (currentCoroutineContext().isActive && System.currentTimeMillis() < deadline) {
+                        val head = runCatching { track.playbackHeadPosition }.getOrDefault(0)
+                        if (head >= padded.size - 256) break
+                        delay(30L)
+                    }
+                }
             }
-            if (currentCoroutineContext().isActive) {
-                // Drain hardware audio buffer cleanly before returning
-                val waitMs = ((minBuf.toLong() * 1000L) / (sampleRate * 2L)).coerceIn(40L, 180L)
-                delay(waitMs)
+            val underruns = runCatching { track.underrunCount }.getOrDefault(0)
+            if (underruns > 0) {
+                Log.w("PiperTTS", "AudioTrack underruns=$underruns (static=$useStatic, samples=${padded.size})")
             }
         } catch (ce: CancellationException) {
             throw ce

@@ -29,6 +29,9 @@ class IpaToPiperMapperTest {
 
         assertEquals("pˈɜːɹmɪt", IpaToPiperMapper.normalizeToPiperIpa("/ˈpɜːrmɪt/"))
         assertEquals("pɚmˈɪt", IpaToPiperMapper.normalizeToPiperIpa("/pərˈmɪt/"))
+        // Unstressed ɝ stays ɚ (e.g. lecture), stressed ˈɝ becomes ˈɜːɹ
+        assertEquals("lˈɛktʃɚ", IpaToPiperMapper.normalizeToPiperIpa("/ˈlɛktʃɝ/"))
+        assertEquals("fˈɜːɹst", IpaToPiperMapper.normalizeToPiperIpa("/ˈfɝst/"))
     }
 
     @Test

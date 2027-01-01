@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -112,8 +113,9 @@ class PiperNeuralEngine(private val context: Context) {
             }
 
             val ortEnv = OrtEnvironment.getEnvironment()
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
+                setIntraOpNumThreads(threads)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             val ortSession = ortEnv.createSession(localModel.absolutePath, opts)
@@ -154,8 +156,11 @@ class PiperNeuralEngine(private val context: Context) {
         val tokenIds = IpaToPiperMapper.toTokenIds(piperIpa, cfg.phoneme_id_map)
         if (tokenIds.size <= 3) return null
 
+        val isSentence = piperIpa.contains(' ')
         val lengthScale = cfg.inference.length_scale / speed
-        val scalesArr = floatArrayOf(cfg.inference.noise_scale, lengthScale, cfg.inference.noise_w)
+        val noiseW = if (isSentence) min(cfg.inference.noise_w, 0.65f) else cfg.inference.noise_w
+        val scalesArr = floatArrayOf(cfg.inference.noise_scale, lengthScale, noiseW)
+        val t0 = System.currentTimeMillis()
 
         var inputTensor: OnnxTensor? = null
         var lenTensor: OnnxTensor? = null
@@ -192,6 +197,9 @@ class PiperNeuralEngine(private val context: Context) {
             if (floats.isEmpty()) return null
 
             val pcm = floatToCleanPcm16(floats, cfg.audio.sample_rate)
+            val synthMs = System.currentTimeMillis() - t0
+            val durMs = (pcm.size * 1000L) / cfg.audio.sample_rate
+            Log.d("PiperTTS", "IPA=[$piperIpa] synth=${synthMs}ms dur=${durMs}ms")
             SynthesizedAudio(pcm, cfg.audio.sample_rate)
         } catch (_: Throwable) {
             null

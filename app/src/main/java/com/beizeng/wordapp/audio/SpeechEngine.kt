@@ -135,6 +135,22 @@ class SpeechEngine(context: Context) {
         }
     }
 
+    /**
+     * Background pre-synthesis so tapping an example speaker button plays instantly (0ms wait).
+     */
+    fun prewarmSentence(sentence: String) {
+        val trimmed = sentence.trim()
+        if (trimmed.isEmpty() || !currentSettings.useNeuralVoice) return
+        scope.launch(Dispatchers.Default) {
+            if (piper.initialize()) {
+                val ipa = phonemizer.sentenceToPiperIpa(trimmed)
+                if (ipa.isNotBlank()) {
+                    piper.synthesizePiperIpa(ipa, speed = currentSettings.speechRate.coerceIn(0.6f, 1.4f))
+                }
+            }
+        }
+    }
+
     suspend fun speakPronunciationAndWait(
         word: String,
         pron: PronunciationEntry? = null,

@@ -133,6 +133,12 @@ fun ReviewScreen(
         }
     }
 
+    LaunchedEffect(revealed, currentCard?.id) {
+        if (revealed && currentCard != null) {
+            currentCard.effectiveExamples().firstOrNull()?.en?.let { speechEngine.prewarmSentence(it) }
+        }
+    }
+
     fun handleRating(rating: ReviewRating) {
         val card = currentCard ?: return
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
@@ -192,13 +198,15 @@ fun ReviewScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -493,26 +501,36 @@ fun ReviewScreen(
                         )
                     }
                 }
+            }
+            } // end scrollable content column
 
-                // Bottom 3 Spaced-Repetition Rating Buttons
-                if (revealed) {
-                    val keepDays = max(1, currentCard.intervalDays)
-                    val nextKnownDays = SrsEngine.calcNextInterval(currentCard.intervalDays, settings.intervalMultiplier)
-                    val knownSub = if (nextKnownDays >= settings.masteryThresholdDays) {
-                        "${nextKnownDays}天 · 晋升掌握"
-                    } else {
-                        "×${settings.intervalMultiplier} → ${nextKnownDays}天后"
-                    }
+            // Pinned Bottom 3 Spaced-Repetition Rating Buttons
+            if (currentCard != null && revealed) {
+                val keepDays = max(1, currentCard.intervalDays)
+                val nextKnownDays = SrsEngine.calcNextInterval(currentCard.intervalDays, settings.intervalMultiplier)
+                val knownSub = if (nextKnownDays >= settings.masteryThresholdDays) {
+                    "${nextKnownDays}天 · 晋升掌握"
+                } else {
+                    "×${settings.intervalMultiplier} → ${nextKnownDays}天后"
+                }
 
+                Surface(
+                    color = palette.surface,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
                             onClick = { handleRating(ReviewRating.FORGOT) },
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.2.dp, palette.danger),
-                            modifier = Modifier.weight(1f).height(58.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp),
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -525,7 +543,7 @@ fun ReviewScreen(
                             onClick = { handleRating(ReviewRating.FUZZY) },
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.2.dp, palette.warn),
-                            modifier = Modifier.weight(1f).height(58.dp),
+                            modifier = Modifier.weight(1f).height(56.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp),
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -538,7 +556,7 @@ fun ReviewScreen(
                             onClick = { handleRating(ReviewRating.KNOWN) },
                             colors = ButtonDefaults.buttonColors(containerColor = palette.ok),
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1.3f).height(58.dp),
+                            modifier = Modifier.weight(1.3f).height(56.dp),
                             contentPadding = PaddingValues(horizontal = 6.dp),
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -547,14 +565,6 @@ fun ReviewScreen(
                             }
                         }
                     }
-
-                    Text(
-                        text = "提示：左右滑动卡片也可快速评定（左滑不记得 / 右滑记得）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
         }

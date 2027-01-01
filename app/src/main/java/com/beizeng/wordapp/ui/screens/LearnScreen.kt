@@ -117,6 +117,12 @@ fun LearnScreen(
         }
     }
 
+    LaunchedEffect(revealed, currentCard?.id) {
+        if (revealed && currentCard != null) {
+            currentCard.effectiveExamples().firstOrNull()?.en?.let { speechEngine.prewarmSentence(it) }
+        }
+    }
+
     fun handleLearnOutcome(outcome: LearnOutcome) {
         val card = currentCard ?: return
         val elapsedSec = (((System.currentTimeMillis() - cardShownAt) / 1000L).toInt()).coerceIn(1, 180)
@@ -176,13 +182,15 @@ fun LearnScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -500,64 +508,73 @@ fun LearnScreen(
                         )
                     }
                 }
+            }
+            } // end scrollable content column
 
-                // Bottom Learn Action Controls
-                if (revealed) {
-                    val nextGap = SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier)
-                    val isFinalStage = (stage + 1) >= totalStages
-                    val rememberSub = if (isFinalStage) "完成学词 · 明日复习" else "+$nextGap 词后再巩固"
+            // Pinned Bottom Learn Action Controls (always reachable by thumb!)
+            if (currentCard != null && revealed) {
+                val stage = currentItem?.stage ?: 0
+                val totalStages = max(1, settings.learnRepeats)
+                val nextGap = SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier)
+                val isFinalStage = (stage + 1) >= totalStages
+                val rememberSub = if (isFinalStage) "完成学词 · 明日复习" else "+$nextGap 词后再巩固"
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Surface(
+                    color = palette.surface,
+                    shadowElevation = 6.dp,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = { handleLearnOutcome(LearnOutcome.AGAIN) },
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.2.dp, palette.danger),
-                            modifier = Modifier.weight(1f).height(56.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("还没记住", color = palette.danger, fontWeight = FontWeight.Bold)
-                                Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                            OutlinedButton(
+                                onClick = { handleLearnOutcome(LearnOutcome.AGAIN) },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.2.dp, palette.danger),
+                                modifier = Modifier.weight(1f).height(54.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("还没记住", color = palette.danger, fontWeight = FontWeight.Bold)
+                                    Text("马上再练", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                                }
                             }
-                        }
 
-                        Button(
-                            onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1.4f).height(56.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp),
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("记住了", color = Color.White, fontWeight = FontWeight.Bold)
-                                Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f))
+                            Button(
+                                onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1.4f).height(54.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("记住了", color = Color.White, fontWeight = FontWeight.Bold)
+                                    Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.85f))
+                                }
                             }
-                        }
 
-                        OutlinedButton(
-                            onClick = { handleLearnOutcome(LearnOutcome.KNOWN_ALREADY) },
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.2.dp, palette.ok),
-                            modifier = Modifier.weight(0.95f).height(56.dp),
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("早会了", color = palette.ok, fontWeight = FontWeight.Bold)
-                                Text("30天后", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                            OutlinedButton(
+                                onClick = { handleLearnOutcome(LearnOutcome.KNOWN_ALREADY) },
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.2.dp, palette.ok),
+                                modifier = Modifier.weight(0.95f).height(54.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("早会了", color = palette.ok, fontWeight = FontWeight.Bold)
+                                    Text("30天后", style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                                }
                             }
                         }
                     }
-
-                    Text(
-                        text = "提示：也可左右滑动卡片快速判定（左滑重练 / 右滑记住）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
         }
