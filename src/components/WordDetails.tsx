@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, Eye, EyeOff, Volume1, Volume2 } from 'lucide-react';
-import { getDisplayPhonetic, type WordCard } from '../types/models';
+import {
+  getDisplayPhonetic,
+  getPronunciationSpeakText,
+  type WordCard,
+} from '../types/models';
 import { speakWord } from '../utils/speech';
 
 interface PronunciationRowProps {
@@ -66,14 +70,17 @@ export function PronunciationRow({
   return (
     <div className="pron-list">
       {items.map((item, idx) => {
-        const textToSpeak = card.word;
+        const textToSpeak = getPronunciationSpeakText(card.word, item, items.length);
         const key = `${item.pos ?? 'p'}-${idx}`;
         const ipa = getDisplayPhonetic(item, speechLang);
         const hasDualAccent = Boolean(
           item.phoneticUS && item.phoneticUK && item.phoneticUS !== item.phoneticUK
         );
         const accentTag = hasDualAccent ? (speechLang === 'en-GB' ? '英' : '美') : '';
-        const tooltip = `点击朗读 ${card.word} (快捷键 R)`;
+        const tooltip =
+          textToSpeak !== card.word
+            ? `点击听${item.pos ?? '动词'}重音读法（${textToSpeak}）`
+            : `点击朗读 ${card.word} (快捷键 R)`;
         return (
           <button
             key={key}

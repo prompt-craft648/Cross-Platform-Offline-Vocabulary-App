@@ -36,6 +36,27 @@ export function getDisplayPhonetic(
 }
 
 /**
+ * Determine the optimal TTS text for a specific pronunciation entry.
+ * On multi-pronunciation heteronyms (e.g. n. record vs v. record), browser Web Speech API
+ * cannot take raw IPA tags; using the natural English infinitive "to <word>" on the verb
+ * pronunciation reliably produces verb stress without prepending awkward articles ("a ") to nouns.
+ */
+export function getPronunciationSpeakText(
+  word: string,
+  entry: PronunciationEntry,
+  totalPronunciations: number
+): string {
+  if (entry.speakText) return entry.speakText;
+  if (totalPronunciations > 1 && entry.pos) {
+    const pos = entry.pos.trim().toLowerCase();
+    if (/^(?:v|vt|vi)\.$/.test(pos)) {
+      return `to ${word}`;
+    }
+  }
+  return word;
+}
+
+/**
  * Format a WordCard's phonetics for compact display matching the selected accent.
  */
 export function formatCardPhonetics(

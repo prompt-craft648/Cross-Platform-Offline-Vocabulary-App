@@ -3,6 +3,7 @@ import { validateBackupPayload } from '../db/storage';
 import {
   DEFAULT_SETTINGS,
   formatCardPhonetics,
+  getPronunciationSpeakText,
   normalizeWordCard,
   type DailyLog,
   type LearnSessionItem,
@@ -362,5 +363,14 @@ describe('SRS x1.5 engine', () => {
     });
     expect(formatCardPhonetics(dualIpaCard, 'en-US')).toBe('n. /ˈrekərd/ / v. /rɪˈkɔːrd/');
     expect(formatCardPhonetics(dualIpaCard, 'en-GB')).toBe('n. /ˈrekɔːd/ / v. /rɪˈkɔːd/');
+    expect(
+      getPronunciationSpeakText('record', dualIpaCard.pronunciations[0], 2)
+    ).toBe('record');
+    expect(
+      getPronunciationSpeakText('record', dualIpaCard.pronunciations[1], 2)
+    ).toBe('to record');
+    expect(
+      getPronunciationSpeakText('abandon', { pos: 'v.', phonetic: '/əˈbændən/' }, 1)
+    ).toBe('abandon');
   });
 });

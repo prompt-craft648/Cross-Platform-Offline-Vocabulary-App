@@ -2638,6 +2638,34 @@ button {
   line-height: 1.15;
 }
 
+.walkman-pron-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.walkman-pron-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--muted);
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease,
+    transform 0.2s var(--ease-spring);
+}
+
+.walkman-pron-pill.active {
+  border-color: var(--learn);
+  background: var(--learn-soft);
+  color: var(--learn);
+  transform: scale(1.04);
+}
+
 .walkman-meaning {
   font-size: 17px;
   font-weight: 700;

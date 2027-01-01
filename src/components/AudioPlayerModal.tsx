@@ -12,7 +12,8 @@ import {
 } from 'lucide-react';
 import { isDueForReview, isHardWord } from '../core/srs';
 import {
-  formatCardPhonetics,
+  getDisplayPhonetic,
+  getPronunciationSpeakText,
   type AppSettings,
   type WordBook,
   type WordCard,
@@ -83,6 +84,7 @@ export function AudioPlayerModal({
   );
   const [playing, setPlaying] = useState(false);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [activePronIdx, setActivePronIdx] = useState<number | null>(null);
   const [activeExampleIdx, setActiveExampleIdx] = useState(0);
   const [stageLabel, setStageLabel] = useState('就绪 · 点击播放开始离线磨耳朵');
 
@@ -145,6 +147,7 @@ export function AudioPlayerModal({
   // Reset index when source or shuffle changes
   useEffect(() => {
     setCurrentIndex(0);
+    setActivePronIdx(null);
     setActiveExampleIdx(0);
     setPlaying(false);
     setStageLabel('就绪 · 点击播放开始离线磨耳朵');
@@ -218,22 +221,43 @@ export function AudioPlayerModal({
     const { signal } = controller;
 
     const run = async () => {
+      setActivePronIdx(0);
       setActiveExampleIdx(0);
-      const speakText = card.word;
       const repeats = playbackOptsRef.current.wordRepeats;
 
-      for (let i = 0; i < repeats; i++) {
-        if (signal.aborted) return;
-        setStageLabel(`朗读单词 (${i + 1}/${repeats})`);
-        await speakUtteranceAsync(
-          speakText,
-          settings.speechLang,
-          playbackOptsRef.current.rate,
-          signal
+      const pronEntries =
+        card.pronunciations.length > 0
+          ? card.pronunciations
+          : [{ phonetic: card.phonetic }];
+
+      for (let pi = 0; pi < pronEntries.length; pi++) {
+        const entry = pronEntries[pi];
+        const speakText = getPronunciationSpeakText(
+          card.word,
+          entry,
+          pronEntries.length
         );
-        if (signal.aborted) return;
-        await abortableSleep(500, signal);
+        const posLabel = entry.pos ? ` ${entry.pos}` : '';
+        setActivePronIdx(pi);
+
+        for (let i = 0; i < repeats; i++) {
+          if (signal.aborted) return;
+          setStageLabel(
+            pronEntries.length > 1
+              ? `朗读读音 ${pi + 1}/${pronEntries.length}${posLabel} (${i + 1}/${repeats})`
+              : `朗读单词 (${i + 1}/${repeats})`
+          );
+          await speakUtteranceAsync(
+            speakText,
+            settings.speechLang,
+            playbackOptsRef.current.rate,
+            signal
+          );
+          if (signal.aborted) return;
+          await abortableSleep(500, signal);
+        }
       }
+      setActivePronIdx(null);
 
       if (playbackOptsRef.current.readChinese && card.meaning) {
         if (signal.aborted) return;
@@ -319,12 +343,14 @@ export function AudioPlayerModal({
 
   const handlePrev = () => {
     if (playlist.length === 0) return;
+    setActivePronIdx(null);
     setActiveExampleIdx(0);
     setCurrentIndex((i) => (i - 1 + playlist.length) % playlist.length);
   };
 
   const handleNext = () => {
     if (playlist.length === 0) return;
+    setActivePronIdx(null);
     setActiveExampleIdx(0);
     setCurrentIndex((i) => (i + 1) % playlist.length);
   };
@@ -429,8 +455,21 @@ export function AudioPlayerModal({
               <div className="walkman-word">{currentCard.word}</div>
 
               {(currentCard.pronunciations.length > 0 || currentCard.phonetic) && (
-                <div style={{ fontSize: 14, color: 'var(--muted)' }}>
-                  {formatCardPhonetics(currentCard, settings.speechLang, ' · ')}
+                <div className="walkman-pron-row">
+                  {(currentCard.pronunciations.length > 0
+                    ? currentCard.pronunciations
+                    : [{ phonetic: currentCard.phonetic }]
+                  ).map((p, idx) => (
+                    <span
+                      key={`${p.pos ?? 'p'}-${idx}`}
+                      className={`walkman-pron-pill ${
+                        playing && activePronIdx === idx ? 'active' : ''
+                      }`}
+                    >
+                      {p.pos && <strong>{p.pos}</strong>}
+                      <span>{getDisplayPhonetic(p, settings.speechLang)}</span>
+                    </span>
+                  ))}
                 </div>
               )}
 
