@@ -58,6 +58,10 @@ function mergePronunciationsPreservingSpeakText(
       ) ?? original[idx];
     return {
       ...p,
+      phoneticUS:
+        match?.phoneticUS && p.phonetic === match.phonetic ? match.phoneticUS : undefined,
+      phoneticUK:
+        match?.phoneticUK && p.phonetic === match.phonetic ? match.phoneticUK : undefined,
       speakText: p.speakText || match?.speakText,
     };
   });

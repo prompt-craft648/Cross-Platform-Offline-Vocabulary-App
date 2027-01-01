@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { validateBackupPayload } from '../db/storage';
 import {
   DEFAULT_SETTINGS,
+  formatCardPhonetics,
   normalizeWordCard,
   type DailyLog,
   type LearnSessionItem,
@@ -351,5 +352,15 @@ describe('SRS x1.5 engine', () => {
     const badges = computeAchievements(learnedWords, logs, [], '2026-11-29');
     expect(badges.find((b) => b.id === 'first-10')?.unlocked).toBe(true);
     expect(badges.find((b) => b.id === 'centurion')?.unlocked).toBe(false);
+
+    const dualIpaCard = makeWord({
+      word: 'record',
+      pronunciations: [
+        { pos: 'n.', phonetic: '/ˈrekərd/', phoneticUS: '/ˈrekərd/', phoneticUK: '/ˈrekɔːd/' },
+        { pos: 'v.', phonetic: '/rɪˈkɔːrd/', phoneticUS: '/rɪˈkɔːrd/', phoneticUK: '/rɪˈkɔːd/' },
+      ],
+    });
+    expect(formatCardPhonetics(dualIpaCard, 'en-US')).toBe('n. /ˈrekərd/ / v. /rɪˈkɔːrd/');
+    expect(formatCardPhonetics(dualIpaCard, 'en-GB')).toBe('n. /ˈrekɔːd/ / v. /rɪˈkɔːd/');
   });
 });

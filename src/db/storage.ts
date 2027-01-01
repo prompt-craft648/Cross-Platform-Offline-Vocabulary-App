@@ -1,3 +1,4 @@
+import { BUILT_IN_BOOK_PACKS } from '../data/builtInBooks';
 import {
   createStarterData,
   STARTER_BOOK_ID,
@@ -343,6 +344,32 @@ export async function initDatabase(): Promise<{
           }
         }
       }
+
+      // Also upgrade dual US/UK phonetics for any previously installed built-in packs (preserving user progress)
+      const allBooksInDb = await reqToPromise<WordBook[]>(bookStore.getAll());
+      const wordStore = tx.objectStore(STORE_WORDS);
+      for (const pack of BUILT_IN_BOOK_PACKS) {
+        const matchingBooks = allBooksInDb.filter((b) => b.name === pack.name);
+        if (matchingBooks.length === 0) continue;
+        const packByWord = new Map(pack.items.map((it) => [it.word.toLowerCase(), it]));
+        for (const mb of matchingBooks) {
+          const bookWords = await reqToPromise<WordCard[]>(
+            wordStore.index('bookId').getAll(mb.id)
+          );
+          for (const bw of bookWords) {
+            const tmpl = packByWord.get(bw.word.toLowerCase());
+            if (tmpl) {
+              wordStore.put(
+                normalizeWordCard({
+                  ...bw,
+                  pronunciations: tmpl.pronunciations,
+                })
+              );
+            }
+          }
+        }
+      }
+
       settingsStore.put({ key: 'starterVersion', value: STARTER_BOOK_VERSION });
     }
   }

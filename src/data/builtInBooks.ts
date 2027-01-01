@@ -24,7 +24,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'accommodate',
-    pronunciations: [{ pos: 'v.', phonetic: '/əˈkɒmədeɪt/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/əˈkɑːmədeɪt/', phoneticUS: '/əˈkɑːmədeɪt/', phoneticUK: '/əˈkɒmədeɪt/' }],
     meaning: 'v. 容纳；为……提供住宿；适应；迁就',
     englishMeaning: 'v. to provide space or lodging for; to adapt to someone’s needs or wishes.',
     examples: [
@@ -105,7 +105,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'coherent',
-    pronunciations: [{ pos: 'adj.', phonetic: '/kəʊˈhɪərənt/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/koʊˈhɪrənt/', phoneticUS: '/koʊˈhɪrənt/', phoneticUK: '/kəʊˈhɪərənt/' }],
     meaning: 'adj. 连贯的；条理清楚的；一致的',
     englishMeaning: 'adj. logical, consistent, and clearly organized so it is easy to understand.',
     examples: [
@@ -131,7 +131,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'comprehend',
-    pronunciations: [{ pos: 'v.', phonetic: '/ˌkɒmprɪˈhend/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ˌkɑːmprɪˈhend/', phoneticUS: '/ˌkɑːmprɪˈhend/', phoneticUK: '/ˌkɒmprɪˈhend/' }],
     meaning: 'v. 理解；领会；包含',
     englishMeaning: 'v. to grasp mentally and understand fully.',
     examples: [
@@ -144,7 +144,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'consolidate',
-    pronunciations: [{ pos: 'v.', phonetic: '/kənˈsɒlɪdeɪt/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/kənˈsɑːlɪdeɪt/', phoneticUS: '/kənˈsɑːlɪdeɪt/', phoneticUK: '/kənˈsɒlɪdeɪt/' }],
     meaning: 'v. 巩固；加强；合并',
     englishMeaning: 'v. to make something physically stronger or more solid; to combine into a whole.',
     examples: [
@@ -157,7 +157,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'controversial',
-    pronunciations: [{ pos: 'adj.', phonetic: '/ˌkɒntrəˈvɜːʃl/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/ˌkɑːntrəˈvɜːrʃl/', phoneticUS: '/ˌkɑːntrəˈvɜːrʃl/', phoneticUK: '/ˌkɒntrəˈvɜːʃl/' }],
     meaning: 'adj. 有争议的；引起争论的',
     englishMeaning: 'adj. giving rise or likely to give rise to public disagreement or debate.',
     examples: [
@@ -225,7 +225,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'emerge',
-    pronunciations: [{ pos: 'v.', phonetic: '/ɪˈmɜːdʒ/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ɪˈmɜːrdʒ/', phoneticUS: '/ɪˈmɜːrdʒ/', phoneticUK: '/ɪˈmɜːdʒ/' }],
     meaning: 'v. 浮现；出现；显露；摆脱（困境）',
     englishMeaning: 'v. to move out of or away from something and come into view; to become apparent.',
     examples: [
@@ -238,7 +238,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'enhance',
-    pronunciations: [{ pos: 'v.', phonetic: '/ɪnˈhɑːns/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ɪnˈhæns/', phoneticUS: '/ɪnˈhæns/', phoneticUK: '/ɪnˈhɑːns/' }],
     meaning: 'v. 提高；增强；增进',
     englishMeaning: 'v. to intensify, increase, or further improve the quality, value, or extent of.',
     examples: [
@@ -316,7 +316,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'persistent',
-    pronunciations: [{ pos: 'adj.', phonetic: '/pəˈsɪstənt/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/pərˈsɪstənt/', phoneticUS: '/pərˈsɪstənt/', phoneticUK: '/pəˈsɪstənt/' }],
     meaning: 'adj. 坚持不懈的；持久的；持续存在的',
     englishMeaning: 'adj. continuing firmly in a course of action in spite of difficulty or opposition.',
     examples: [
@@ -394,7 +394,7 @@ const CET_CORE_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'versatile',
-    pronunciations: [{ pos: 'adj.', phonetic: '/ˈvɜːsətaɪl/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/ˈvɜːrsətl/', phoneticUS: '/ˈvɜːrsətl/', phoneticUK: '/ˈvɜːsətaɪl/' }],
     meaning: 'adj. 多才多艺的；多用途的；通用的',
     englishMeaning: 'adj. able to adapt or be adapted to many different functions or activities.',
     examples: [
@@ -436,7 +436,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'corroborate',
-    pronunciations: [{ pos: 'v.', phonetic: '/kəˈrɒbəreɪt/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/kəˈrɑːbəreɪt/', phoneticUS: '/kəˈrɑːbəreɪt/', phoneticUK: '/kəˈrɒbəreɪt/' }],
     meaning: 'v. 证实；确证；支持（观点或证词）',
     englishMeaning: 'v. to confirm or give support to a statement, theory, or finding.',
     examples: [
@@ -540,7 +540,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'nuance',
-    pronunciations: [{ pos: 'n.', phonetic: '/ˈnjuːɑːns/' }],
+    pronunciations: [{ pos: 'n.', phonetic: '/ˈnuːɑːns/', phoneticUS: '/ˈnuːɑːns/', phoneticUK: '/ˈnjuːɑːns/' }],
     meaning: 'n. 细微差别；（意义、情感、声音的）微妙之处',
     englishMeaning: 'n. a subtle difference in or shade of meaning, expression, or sound.',
     examples: [
@@ -553,7 +553,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'obsolete',
-    pronunciations: [{ pos: 'adj.', phonetic: '/ˌɒbsəˈliːt/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/ˌɑːbsəˈliːt/', phoneticUS: '/ˌɑːbsəˈliːt/', phoneticUK: '/ˌɒbsəˈliːt/' }],
     meaning: 'adj. 过时的；淘汰的；废弃的',
     englishMeaning: 'adj. no longer produced or used; out of date.',
     examples: [
@@ -566,7 +566,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'paradox',
-    pronunciations: [{ pos: 'n.', phonetic: '/ˈpærədɒks/' }],
+    pronunciations: [{ pos: 'n.', phonetic: '/ˈpærədɑːks/', phoneticUS: '/ˈpærədɑːks/', phoneticUK: '/ˈpærədɒks/' }],
     meaning: 'n. 悖论；自相矛盾的说法或现象',
     englishMeaning: 'n. a seemingly absurd or self-contradictory statement that may prove true.',
     examples: [
@@ -579,7 +579,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'pervasive',
-    pronunciations: [{ pos: 'adj.', phonetic: '/pəˈveɪsɪv/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/pərˈveɪsɪv/', phoneticUS: '/pərˈveɪsɪv/', phoneticUK: '/pəˈveɪsɪv/' }],
     meaning: 'adj. 普遍的；无处不在的；渗透性的',
     englishMeaning: 'adj. spreading widely throughout an area or a group of people.',
     examples: [
@@ -670,7 +670,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'spontaneous',
-    pronunciations: [{ pos: 'adj.', phonetic: '/spɒnˈteɪniəs/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/spɑːnˈteɪniəs/', phoneticUS: '/spɑːnˈteɪniəs/', phoneticUK: '/spɒnˈteɪniəs/' }],
     meaning: 'adj. 自发的；自然产生的；即兴的',
     englishMeaning: 'adj. performed or occurring as a result of a sudden impulse without premeditation.',
     examples: [
@@ -709,7 +709,7 @@ const IELTS_ACADEMIC_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'undermine',
-    pronunciations: [{ pos: 'v.', phonetic: '/ˌʌndəˈmaɪn/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ˌʌndərˈmaɪn/', phoneticUS: '/ˌʌndərˈmaɪn/', phoneticUK: '/ˌʌndəˈmaɪn/' }],
     meaning: 'v. 暗中破坏；逐渐削弱；动摇……的基础',
     englishMeaning: 'v. to lessen the effectiveness, power, or ability of, especially gradually.',
     examples: [
@@ -764,7 +764,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'benchmark',
-    pronunciations: [{ pos: 'n./v.', phonetic: '/ˈbentʃmɑːk/' }],
+    pronunciations: [{ pos: 'n./v.', phonetic: '/ˈbentʃmɑːrk/', phoneticUS: '/ˈbentʃmɑːrk/', phoneticUK: '/ˈbentʃmɑːk/' }],
     meaning: 'n. 基准；性能测试标准 v. 进行基准测试',
     englishMeaning: 'n. a standard or point of reference against which performance is measured.',
     examples: [
@@ -777,7 +777,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'bottleneck',
-    pronunciations: [{ pos: 'n.', phonetic: '/ˈbɒtlnek/' }],
+    pronunciations: [{ pos: 'n.', phonetic: '/ˈbɑːtlnek/', phoneticUS: '/ˈbɑːtlnek/', phoneticUK: '/ˈbɒtlnek/' }],
     meaning: 'n. 瓶颈；拥堵环节；制约因素',
     englishMeaning: 'n. a point of congestion or limitation that slows down an entire system.',
     examples: [
@@ -816,7 +816,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'deterministic',
-    pronunciations: [{ pos: 'adj.', phonetic: '/dɪˌtɜːmɪˈnɪstɪk/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/dɪˌtɜːrmɪˈnɪstɪk/', phoneticUS: '/dɪˌtɜːrmɪˈnɪstɪk/', phoneticUK: '/dɪˌtɜːmɪˈnɪstɪk/' }],
     meaning: 'adj. 确定性的；结果唯一可预测的',
     englishMeaning: 'adj. always producing the exact same output for a given input without randomness.',
     examples: [
@@ -855,7 +855,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'heuristic',
-    pronunciations: [{ pos: 'n./adj.', phonetic: '/hjuəˈrɪstɪk/' }],
+    pronunciations: [{ pos: 'n./adj.', phonetic: '/hjuˈrɪstɪk/', phoneticUS: '/hjuˈrɪstɪk/', phoneticUK: '/hjuəˈrɪstɪk/' }],
     meaning: 'n. 启发式方法；经验法则 adj. 启发式的',
     englishMeaning: 'n. a practical rule-of-thumb method that finds a good solution quickly.',
     examples: [
@@ -868,7 +868,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'idempotent',
-    pronunciations: [{ pos: 'adj.', phonetic: '/ˌaɪdemˈpəʊtənt/' }],
+    pronunciations: [{ pos: 'adj.', phonetic: '/ˌaɪdemˈpoʊtənt/', phoneticUS: '/ˌaɪdemˈpoʊtənt/', phoneticUK: '/ˌaɪdemˈpəʊtənt/' }],
     meaning: 'adj. 幂等的（多次执行与一次执行效果相同）',
     englishMeaning: 'adj. denoting an operation that produces the same result even if applied multiple times.',
     examples: [
@@ -946,7 +946,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'orchestrate',
-    pronunciations: [{ pos: 'v.', phonetic: '/ˈɔːkɪstreɪt/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ˈɔːrkɪstreɪt/', phoneticUS: '/ˈɔːrkɪstreɪt/', phoneticUK: '/ˈɔːkɪstreɪt/' }],
     meaning: 'v. 编排；协调；统筹调度',
     englishMeaning: 'v. to arrange, coordinate, or direct complex components to achieve a smooth result.',
     examples: [
@@ -998,7 +998,7 @@ const TECH_DEV_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'refactor',
-    pronunciations: [{ pos: 'v.', phonetic: '/ˌriːˈfæktə/' }],
+    pronunciations: [{ pos: 'v.', phonetic: '/ˌriːˈfæktər/', phoneticUS: '/ˌriːˈfæktər/', phoneticUK: '/ˌriːˈfæktə/' }],
     meaning: 'v. 重构（代码结构而不改变外部行为）',
     englishMeaning: 'v. to restructure existing code to improve clarity and maintainability without changing behavior.',
     examples: [

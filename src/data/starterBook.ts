@@ -1,7 +1,7 @@
 import { normalizeWordCard, type WordBook, type WordCard } from '../types/models';
 
 export const STARTER_BOOK_ID = 'book-starter-core-30';
-export const STARTER_BOOK_VERSION = 3;
+export const STARTER_BOOK_VERSION = 4;
 
 export type StarterRichItem = Pick<
   WordCard,
@@ -20,8 +20,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'record',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈrekɔːd/' },
-      { pos: 'v.', phonetic: '/rɪˈkɔːd/' },
+      { pos: 'n.', phonetic: '/ˈrekərd/', phoneticUS: '/ˈrekərd/', phoneticUK: '/ˈrekɔːd/' },
+      { pos: 'v.', phonetic: '/rɪˈkɔːrd/', phoneticUS: '/rɪˈkɔːrd/', phoneticUK: '/rɪˈkɔːd/' },
     ],
     meaning: 'n. 记录；最高纪录；唱片 v. 记录；录制',
     englishMeaning:
@@ -100,7 +100,7 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'project',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈprɒdʒekt/' },
+      { pos: 'n.', phonetic: '/ˈprɑːdʒekt/', phoneticUS: '/ˈprɑːdʒekt/', phoneticUK: '/ˈprɒdʒekt/' },
       { pos: 'v.', phonetic: '/prəˈdʒekt/' },
     ],
     meaning: 'n. 项目；工程；课题 v. 预测；投射；规划',
@@ -137,7 +137,7 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'conduct',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈkɒndʌkt/' },
+      { pos: 'n.', phonetic: '/ˈkɑːndʌkt/', phoneticUS: '/ˈkɑːndʌkt/', phoneticUK: '/ˈkɒndʌkt/' },
       { pos: 'v.', phonetic: '/kənˈdʌkt/' },
     ],
     meaning: 'n. 行为；举止 v. 实施；进行；引导；传导',
@@ -170,7 +170,7 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'progress',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈprəʊɡres/' },
+      { pos: 'n.', phonetic: '/ˈprɑːɡres/', phoneticUS: '/ˈprɑːɡres/', phoneticUK: '/ˈprəʊɡres/' },
       { pos: 'v.', phonetic: '/prəˈɡres/' },
     ],
     meaning: 'n. 进步；进展 v. 推进；进步',
@@ -235,8 +235,8 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   {
     word: 'permit',
     pronunciations: [
-      { pos: 'n.', phonetic: '/ˈpɜːmɪt/' },
-      { pos: 'v.', phonetic: '/pəˈmɪt/' },
+      { pos: 'n.', phonetic: '/ˈpɜːrmɪt/', phoneticUS: '/ˈpɜːrmɪt/', phoneticUK: '/ˈpɜːmɪt/' },
+      { pos: 'v.', phonetic: '/pərˈmɪt/', phoneticUS: '/pərˈmɪt/', phoneticUK: '/pəˈmɪt/' },
     ],
     meaning: 'n. 许可证；执照 v. 允许；准许',
     englishMeaning:
@@ -326,7 +326,9 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'coherent',
-    pronunciations: [{ pos: 'adj.', phonetic: '/kəʊˈhɪərənt/' }],
+    pronunciations: [
+      { pos: 'adj.', phonetic: '/koʊˈhɪrənt/', phoneticUS: '/koʊˈhɪrənt/', phoneticUK: '/kəʊˈhɪərənt/' },
+    ],
     meaning: 'adj. 连贯的；有条理的；清晰的',
     englishMeaning: 'logical, well-organized, and consistent; forming a unified whole.',
     examples: [
@@ -506,7 +508,9 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'versatile',
-    pronunciations: [{ pos: 'adj.', phonetic: '/ˈvɜːsətaɪl/' }],
+    pronunciations: [
+      { pos: 'adj.', phonetic: '/ˈvɜːrsətl/', phoneticUS: '/ˈvɜːrsətl/', phoneticUK: '/ˈvɜːsətaɪl/' },
+    ],
     meaning: 'adj. 多才多艺的；多用途的；通用的',
     englishMeaning: 'able to adapt or be adapted to many different functions or activities.',
     examples: [
@@ -781,7 +785,9 @@ export const STARTER_ITEMS: StarterRichItem[] = [
   },
   {
     word: 'nuance',
-    pronunciations: [{ pos: 'n.', phonetic: '/ˈnjuːɑːns/' }],
+    pronunciations: [
+      { pos: 'n.', phonetic: '/ˈnuːɑːns/', phoneticUS: '/ˈnuːɑːns/', phoneticUK: '/ˈnjuːɑːns/' },
+    ],
     meaning: 'n. 细微差别；微妙之处',
     englishMeaning: 'a subtle difference in or shade of meaning, expression, or sound.',
     examples: [

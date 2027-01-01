@@ -28,11 +28,12 @@ import {
 } from '../core/parser';
 import { isDueForReview, isHardWord } from '../core/srs';
 import { BUILT_IN_BOOK_PACKS, type BuiltInBookPack } from '../data/builtInBooks';
-import type {
-  AppSettings,
-  WordBook,
-  WordCard,
-  WordStatus,
+import {
+  formatCardPhonetics,
+  type AppSettings,
+  type WordBook,
+  type WordCard,
+  type WordStatus,
 } from '../types/models';
 import { formatShortDate } from '../utils/date';
 import { speakWord } from '../utils/speech';
@@ -977,18 +978,10 @@ export function BooksView({
                                   <Star size={12} color="#d97706" fill="#d97706" />
                                 )}
                               </div>
-                              {w.pronunciations.length > 0 ? (
+                              {(w.pronunciations.length > 0 || w.phonetic) && (
                                 <div style={{ fontSize: 11, color: 'var(--muted)', paddingLeft: 20 }}>
-                                  {w.pronunciations
-                                    .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
-                                    .join(' / ')}
+                                  {formatCardPhonetics(w, settings.speechLang)}
                                 </div>
-                              ) : (
-                                w.phonetic && (
-                                  <div style={{ fontSize: 11, color: 'var(--muted)', paddingLeft: 20 }}>
-                                    {w.phonetic}
-                                  </div>
-                                )
                               )}
                             </td>
                             <td>
@@ -1148,11 +1141,7 @@ export function BooksView({
                           </div>
                           {(w.pronunciations.length > 0 || w.phonetic) && (
                             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                              {w.pronunciations.length > 0
-                                ? w.pronunciations
-                                    .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
-                                    .join(' / ')
-                                : w.phonetic}
+                              {formatCardPhonetics(w, settings.speechLang)}
                             </div>
                           )}
                           <div style={{ fontSize: 14, marginTop: 4 }}>{w.meaning}</div>

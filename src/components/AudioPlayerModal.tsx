@@ -11,7 +11,12 @@ import {
   X,
 } from 'lucide-react';
 import { isDueForReview, isHardWord } from '../core/srs';
-import type { AppSettings, WordBook, WordCard } from '../types/models';
+import {
+  formatCardPhonetics,
+  type AppSettings,
+  type WordBook,
+  type WordCard,
+} from '../types/models';
 import { ensureAudioKeepAlive, stopAudioKeepAlive } from '../utils/audioKeepAlive';
 import {
   isSpeechSupported,
@@ -404,11 +409,7 @@ export function AudioPlayerModal({
 
               {(currentCard.pronunciations.length > 0 || currentCard.phonetic) && (
                 <div style={{ fontSize: 14, color: 'var(--muted)' }}>
-                  {currentCard.pronunciations.length > 0
-                    ? currentCard.pronunciations
-                        .map((p) => `${p.pos ? `${p.pos} ` : ''}${p.phonetic}`)
-                        .join(' · ')
-                    : currentCard.phonetic}
+                  {formatCardPhonetics(currentCard, settings.speechLang, ' · ')}
                 </div>
               )}
 

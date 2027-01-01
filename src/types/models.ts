@@ -17,7 +17,42 @@ export type FontScale = 'normal' | 'large' | 'xlarge';
 export interface PronunciationEntry {
   pos?: string;
   phonetic: string;
+  phoneticUS?: string;
+  phoneticUK?: string;
   speakText?: string;
+}
+
+/**
+ * Return the accent-matched phonetic string for a PronunciationEntry.
+ */
+export function getDisplayPhonetic(
+  entry: PronunciationEntry,
+  speechLang: 'en-US' | 'en-GB' = 'en-US'
+): string {
+  if (speechLang === 'en-GB') {
+    return entry.phoneticUK || entry.phonetic || entry.phoneticUS || '';
+  }
+  return entry.phoneticUS || entry.phonetic || entry.phoneticUK || '';
+}
+
+/**
+ * Format a WordCard's phonetics for compact display matching the selected accent.
+ */
+export function formatCardPhonetics(
+  card: Pick<WordCard, 'pronunciations' | 'phonetic'>,
+  speechLang: 'en-US' | 'en-GB' = 'en-US',
+  separator: string = ' / '
+): string {
+  if (card.pronunciations.length > 0) {
+    return card.pronunciations
+      .map((p) => {
+        const ipa = getDisplayPhonetic(p, speechLang);
+        return `${p.pos ? `${p.pos} ` : ''}${ipa}`;
+      })
+      .filter(Boolean)
+      .join(separator);
+  }
+  return card.phonetic;
 }
 
 export interface ExampleSentence {
@@ -158,12 +193,25 @@ export function normalizeWordCard(
   const pronunciations: PronunciationEntry[] =
     rawPronunciations.length > 0
       ? rawPronunciations
-          .filter((p) => p && typeof p.phonetic === 'string' && p.phonetic.trim().length > 0)
-          .map((p) => ({
-            pos: p.pos?.trim() || undefined,
-            phonetic: p.phonetic.trim(),
-            speakText: p.speakText?.trim() || undefined,
-          }))
+          .filter(
+            (p) =>
+              p &&
+              ((typeof p.phonetic === 'string' && p.phonetic.trim().length > 0) ||
+                (typeof p.phoneticUS === 'string' && p.phoneticUS.trim().length > 0) ||
+                (typeof p.phoneticUK === 'string' && p.phoneticUK.trim().length > 0))
+          )
+          .map((p) => {
+            const phoneticUS = p.phoneticUS?.trim() || undefined;
+            const phoneticUK = p.phoneticUK?.trim() || undefined;
+            const phonetic = (p.phonetic?.trim() || phoneticUS || phoneticUK || '').trim();
+            return {
+              pos: p.pos?.trim() || undefined,
+              phonetic,
+              phoneticUS,
+              phoneticUK,
+              speakText: p.speakText?.trim() || undefined,
+            };
+          })
       : legacyPhonetic
       ? [{ phonetic: legacyPhonetic }]
       : [];

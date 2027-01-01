@@ -12,7 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { computeSpellingDiff } from '../core/srs';
-import type { StudyMode, WordCard } from '../types/models';
+import { formatCardPhonetics, type StudyMode, type WordCard } from '../types/models';
 import { triggerHaptic } from '../utils/haptics';
 import { playSoundFx } from '../utils/soundFx';
 import { speakWord } from '../utils/speech';
@@ -211,10 +211,7 @@ export function SpellingPrompt({
 
   const firstText = card.word;
   const maxHintLevel = Math.max(1, Math.min(4, card.word.trim().length - 1));
-  const phoneticStr =
-    card.pronunciations.length > 0
-      ? card.pronunciations.map((p) => p.phonetic).join(' / ')
-      : card.phonetic;
+  const phoneticStr = formatCardPhonetics(card, speechLang);
 
   const submit = () => {
     const cleanTyped = typed.trim();
