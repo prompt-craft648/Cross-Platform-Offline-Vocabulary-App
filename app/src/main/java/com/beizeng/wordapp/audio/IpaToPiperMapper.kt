@@ -22,20 +22,38 @@ object IpaToPiperMapper {
         0x0361, 0x035C, 0x0329, 0x032F, 0x02D0
     )
 
+    private val secondaryStressCommaRegex = Regex(",(?=[^\\s])")
+    private val vowelLengthColonRegex = Regex("([aeiouɑæɔəɛɜɪʊʌ]):(?=[^\\s])")
+    private val spaceBeforePunctRegex = Regex("\\s+([.,!?;:])")
+    private val multiSpaceRegex = Regex("\\s{2,}")
+
     fun normalizeToPiperIpa(rawIpa: String, speechLang: String = "en-US"): String {
         if (rawIpa.isBlank()) return ""
 
-        // Strip slashes/brackets/tie-bars and normalize textbook ASCII stress/length marks
+        // P1-08:
+        // 1. Convert ASCII ':' after a vowel to IPA length mark 'ː' ONLY when followed by non-whitespace
+        //    (so word-final "/bi:/" before '/' and mid-word "ɔ:r" convert, while sentence colons
+        //    followed by whitespace or EOL remain ':').
+        // 2. Strip slashes, brackets, tie-bars, and optional-phoneme parentheses like "/ˈrekɔː(r)d/".
+        // 3. Normalize ASCII & typographic stress marks (' ’ ‘ ′ ʹ) to 'ˈ', and ASCII ',' immediately
+        //    followed by non-whitespace IPA (e.g. ",ɪntəlˈɛktʃuəl") to secondary stress 'ˌ' BEFORE
+        //    relocating stress marks, while leaving sentence commas (", ") intact.
         var s = rawIpa.trim()
+            .replace(vowelLengthColonRegex, "$1ː")
             .replace("/", "")
             .replace("[", "")
             .replace("]", "")
+            .replace("(", "")
+            .replace(")", "")
             .replace("\u0361", "")
             .replace("\u035C", "")
             .replace("\u0329", "")
             .replace("'", "ˈ")
-            // Textbook IPA often uses ASCII ':' after a vowel as length mark (e.g. a: / i:)
-            .replace(Regex("([aeiouɑæɔəɛɜɪʊʌ]):"), "$1ː")
+            .replace("\u2019", "ˈ")
+            .replace("\u2018", "ˈ")
+            .replace("\u2032", "ˈ")
+            .replace("\u02B9", "ˈ")
+            .replace(secondaryStressCommaRegex, "ˌ")
 
         s = s.replace('g', 'ɡ')
             .replace("ɜːr", "ɜːɹ")
@@ -67,8 +85,8 @@ object IpaToPiperMapper {
         }
 
         val collapsed = sb.toString()
-            .replace(Regex("\\s+([.,!?;:])"), "$1")
-            .replace(Regex("\\s{2,}"), " ")
+            .replace(spaceBeforePunctRegex, "$1")
+            .replace(multiSpaceRegex, " ")
             .trim()
 
         // First relocate stress marks right before the nucleus vowel, THEN distinguish

@@ -12,12 +12,26 @@ import com.beizeng.wordapp.audio.WalkmanController
 import com.beizeng.wordapp.core.DateUtil
 import com.beizeng.wordapp.core.ForecastDay
 import com.beizeng.wordapp.data.BuiltInBookPack
+import com.beizeng.wordapp.data.WordRepository
 import com.beizeng.wordapp.data.db.WordListItemRow
 import com.beizeng.wordapp.model.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.Duration
+import java.time.ZonedDateTime
+
+data class BookPagingQuery(
+    val bookId: String,
+    val filterKey: String,
+    val sortKey: String,
+    val searchQuery: String,
+)
 
 /**
  * Ultra-lightweight UI state (P0-03): ZERO `words: List<WordCard>` in global state!
@@ -71,7 +85,11 @@ data class MainUiState(
 
     val activeReviewRemainingCount: Int
         get() = reviewSession
-            ?.takeIf { it.dateKey == todayKey && it.items.isNotEmpty() }
+            ?.takeIf {
+                it.dateKey == todayKey &&
+                    it.items.isNotEmpty() &&
+                    (it.scope != "ACTIVE_BOOK" || it.bookId == activeBook?.id)
+            }
             ?.items?.size ?: 0
 }
 
@@ -90,11 +108,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val writeQueue = Channel<suspend () -> Unit>(capacity = Channel.UNLIMITED)
 
+    private val _bookPagingQuery = MutableStateFlow<BookPagingQuery?>(null)
+
+    /**
+     * Single non-leaking Paging 3 stream (P1-01): switching books, filters, sorts, or search
+     * cancels the previous PagingSource automatically via flatMapLatest!
+     */
+    val bookWordsPagingFlow: Flow<PagingData<WordListItemRow>> = _bookPagingQuery
+        .flatMapLatest { q ->
+            if (q == null || q.bookId.isBlank()) {
+                flowOf(PagingData.empty())
+            } else {
+                repo.pagingBookWords(q.bookId, q.filterKey, q.sortKey, q.searchQuery)
+            }
+        }
+        .cachedIn(viewModelScope)
+
     private val globalStatsFlow: Flow<GlobalWordStats> = _todayKey.flatMapLatest { repo.observeGlobalStats(it) }
     private val bookSummariesFlow: Flow<Map<String, BookWordSummary>> = _todayKey.flatMapLatest { repo.observeBookSummaries(it) }
     private val forecastFlow: Flow<List<ForecastDay>> = _todayKey.flatMapLatest { repo.observeForecast(it, 7) }
     private val learnSessionFlow: Flow<PersistedStudySession?> = repo.observeStudySession("learn")
-    private val reviewSessionFlow: Flow<PersistedStudySession?> = repo.observeStudySession("review")
+    private val reviewSessionsFlow: Flow<List<PersistedStudySession>> = repo.observeReviewSessions()
 
     val uiState: StateFlow<MainUiState> = combine(
         _ready,
@@ -105,23 +139,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         forecastFlow,
         repo.dailyLogsFlow,
         learnSessionFlow,
-        reviewSessionFlow,
+        reviewSessionsFlow,
         repo.settingsFlow,
         speechEngine.status,
         _builtInPacks,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
+        val todayKey = arr[1] as String
+        @Suppress("UNCHECKED_CAST")
+        val books = arr[2] as List<WordBook>
+        @Suppress("UNCHECKED_CAST")
+        val reviewSessions = arr[8] as List<PersistedStudySession>
+        val settings = arr[9] as AppSettings
+        val activeBook = books.firstOrNull { it.id == settings.activeBookId } ?: books.firstOrNull()
+        val activeReviewSession = WordRepository.pickLatestActiveReviewSession(
+            sessions = reviewSessions,
+            todayKey = todayKey,
+            activeBookId = activeBook?.id,
+        )
+        @Suppress("UNCHECKED_CAST")
         MainUiState(
             ready = arr[0] as Boolean,
-            todayKey = arr[1] as String,
-            books = arr[2] as List<WordBook>,
+            todayKey = todayKey,
+            books = books,
             bookSummaries = arr[3] as Map<String, BookWordSummary>,
             globalStats = arr[4] as GlobalWordStats,
             forecast = arr[5] as List<ForecastDay>,
             dailyLogs = arr[6] as List<DailyLog>,
             learnSession = arr[7] as PersistedStudySession?,
-            reviewSession = arr[8] as PersistedStudySession?,
-            settings = arr[9] as AppSettings,
+            reviewSession = activeReviewSession,
+            settings = settings,
             speechStatus = arr[10] as SpeechEngineStatus,
             builtInPacks = arr[11] as List<BuiltInBookPack>,
         )
@@ -133,20 +180,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            try {
+                repo.ensureInitialized()
+                _builtInPacks.value = repo.getBuiltInPacks()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                showToast("初始化异常：${err.message ?: "请重启应用"}")
+            } finally {
+                _ready.value = true
+            }
             for (action in writeQueue) {
-                runCatching { action() }.onFailure { err ->
+                try {
+                    action()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     showToast("操作失败：${err.message ?: "请重试"}")
                 }
             }
         }
         viewModelScope.launch {
-            repo.ensureInitialized()
-            _builtInPacks.value = repo.getBuiltInPacks()
-            _ready.value = true
-        }
-        viewModelScope.launch {
             repo.settingsFlow.collect { s ->
                 speechEngine.updateSettings(s)
+            }
+        }
+        // Lightweight midnight rollover ticker (P1-06): keeps todayKey fresh across 00:00
+        viewModelScope.launch {
+            while (isActive) {
+                val now = ZonedDateTime.now()
+                val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay(now.zone)
+                val waitMs = (Duration.between(now, nextMidnight).toMillis() + 500L).coerceAtLeast(1_000L)
+                delay(waitMs)
+                syncTodayKey()
             }
         }
     }
@@ -155,9 +221,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         writeQueue.trySend(block)
     }
 
-    fun refreshToday() {
+    private suspend fun awaitPendingWrites() {
+        val barrier = CompletableDeferred<Unit>()
+        if (writeQueue.trySend { barrier.complete(Unit) }.isSuccess) {
+            barrier.await()
+        }
+    }
+
+    private fun syncTodayKey(): String {
         val nowKey = DateUtil.todayKey()
         if (_todayKey.value != nowKey) _todayKey.value = nowKey
+        return nowKey
+    }
+
+    fun refreshToday() {
+        syncTodayKey()
         speechEngine.refreshStatus()
     }
 
@@ -170,17 +248,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastEvents.tryEmit(msg)
     }
 
-    // --- Paging 3 & On-Demand Queries (P0-03) ---
+    // --- Paging 3 & On-Demand Queries (P0-03, P1-01, P1-13) ---
 
-    fun bookWordsPagingFlow(
+    fun setBookPagingQuery(
         bookId: String,
         filterKey: String,
         sortKey: String,
         searchQuery: String,
-    ): Flow<PagingData<WordListItemRow>> {
-        return repo.pagingBookWords(bookId, filterKey, sortKey, searchQuery)
-            .cachedIn(viewModelScope)
+    ) {
+        val next = if (bookId.isBlank()) null else BookPagingQuery(bookId, filterKey, sortKey, searchQuery)
+        if (_bookPagingQuery.value != next) {
+            _bookPagingQuery.value = next
+        }
     }
+
+    fun observeWordById(wordId: String): Flow<WordCard?> =
+        repo.observeWordById(wordId)
 
     fun observeDeckCards(ids: List<String>): Flow<Map<String, WordCard>> =
         repo.observeWordsByIds(ids)
@@ -221,14 +304,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ): List<WordCard> = repo.getFilteredBookWordsForRadio(bookId, filterKey, sortKey, searchQuery)
 
     suspend fun loadWalkmanPlaylist(sourceKey: String): List<WordCard> {
+        val today = syncTodayKey()
         val st = uiState.value
-        return repo.getWalkmanPlaylist(sourceKey, st.activeBook?.id, st.todayKey)
+        return repo.getWalkmanPlaylist(sourceKey, st.activeBook?.id, today)
     }
 
-    // --- Study Session Persistence (P1-01) ---
+    // --- Study Session Persistence (P0-07, P1-01, P1-02) ---
 
-    suspend fun getStudySession(sessionKey: String): PersistedStudySession? =
-        repo.getStudySession(sessionKey)
+    suspend fun getStudySession(sessionKey: String): PersistedStudySession? {
+        awaitPendingWrites()
+        return repo.getStudySession(sessionKey)
+    }
+
+    suspend fun getLatestActiveReviewSession(
+        todayKey: String,
+        activeBookId: String?,
+    ): PersistedStudySession? {
+        awaitPendingWrites()
+        return repo.getLatestActiveReviewSession(todayKey, activeBookId)
+    }
 
     fun saveStudySession(session: PersistedStudySession) {
         enqueueWrite { repo.saveStudySession(session) }
@@ -294,8 +388,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveEditedWord(card: WordCard) {
         enqueueWrite {
-            repo.saveEditedWord(card)
-            showToast("单词已更新")
+            val saved = repo.saveEditedWord(card)
+            if (saved) {
+                showToast("单词已更新")
+            } else {
+                showToast("该单词已不存在，未保存修改")
+            }
         }
     }
 
@@ -371,6 +469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onCommitted: (WordCard?) -> Unit,
     ) {
         enqueueWrite {
+            syncTodayKey()
             val prev = repo.commitLearnGraduationAtomic(
                 wordId = wordId,
                 action = action,
@@ -403,6 +502,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onCommitted: (WordCard?, Boolean) -> Unit,
     ) {
         enqueueWrite {
+            syncTodayKey()
             val (prev, shouldRequeue) = repo.commitReviewAttemptAtomic(
                 wordId = wordId,
                 rating = rating,
@@ -435,7 +535,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         overwriteDuplicates: Boolean,
         onComplete: (Boolean) -> Unit = {},
     ) {
-        viewModelScope.launch {
+        enqueueWrite {
             try {
                 val (added, updated, skipped) = repo.importEntries(
                     targetBookId = targetBookId,
@@ -450,6 +550,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 showToast(summary)
                 onComplete(true)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("导入失败：${e.message ?: "请检查文件格式"}")
                 onComplete(false)
@@ -472,11 +574,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.inspectBackupJson(rawJson).map { it.first }
 
     fun restoreBackupJson(rawJson: String, onFinished: (Boolean) -> Unit = {}) {
-        viewModelScope.launch {
+        enqueueWrite {
             try {
                 val payload = repo.restoreBackupJson(rawJson)
                 showToast("备份已恢复：${payload.books.size} 本词书、${payload.words.size} 个单词")
                 onFinished(true)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("恢复已拦截：${e.message ?: "备份格式无效"}")
                 onFinished(false)

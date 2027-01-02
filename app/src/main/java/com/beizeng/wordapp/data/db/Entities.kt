@@ -103,7 +103,7 @@ data class WordCardEntity(
             synonymsJson = dbJson.encodeToString(w.synonyms),
             starred = w.starred,
             note = w.note,
-            status = w.status,
+            status = w.wordStatus.wire,
             intervalDays = w.intervalDays,
             reps = w.reps,
             lapses = w.lapses,
@@ -136,6 +136,16 @@ data class WordListItemRow(
     val wordStatus: WordStatus
         get() = WordStatus.fromWire(status)
 }
+
+/**
+ * Ultra-lightweight projection for Quiz / Listen distractor sampling (P1-04) —
+ * avoids scanning 6 JSON columns on every card flip.
+ */
+data class QuizDistractorRow(
+    val id: String,
+    val word: String,
+    val meaning: String,
+)
 
 data class BookSummaryDbRow(
     val bookId: String,

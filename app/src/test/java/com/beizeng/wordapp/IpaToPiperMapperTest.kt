@@ -42,6 +42,52 @@ class IpaToPiperMapperTest {
     }
 
     @Test
+    fun commaSecondaryStress_convertsBeforeIpaWhileKeepingSentenceCommasIntact() {
+        // P1-08: ASCII ',' before IPA is secondary stress ˌ, NOT sentence pause ','
+        val intellectual = IpaToPiperMapper.normalizeToPiperIpa("/,ɪntəlˈɛktʃuəl/")
+        assertEquals("ˌɪntəlˈɛktʃuəl", intellectual)
+        assertFalse("Must not contain ASCII comma pause: $intellectual", intellectual.contains(','))
+
+        // Secondary stress before consonant cluster should also relocate right before nucleus vowel
+        val comprehend = IpaToPiperMapper.normalizeToPiperIpa("/,kɑmprɪˈhɛnd/")
+        assertEquals("kˌɑmpɹɪhˈɛnd", comprehend)
+
+        // Sentence commas followed by whitespace remain intact
+        val sentence = IpaToPiperMapper.normalizeToPiperIpa("həlˈoʊ, wˈɜːɹld")
+        assertEquals("həlˈoʊ, wˈɜːɹld", sentence)
+    }
+
+    @Test
+    fun typographicStressMarks_normalizeToPrimaryStressAndRelocate() {
+        assertEquals("ɹˈɛkɚd", IpaToPiperMapper.normalizeToPiperIpa("/’rekərd/"))
+        assertEquals("ɹˈɛkɚd", IpaToPiperMapper.normalizeToPiperIpa("/‘rekərd/"))
+        assertEquals("ɹˈɛkɚd", IpaToPiperMapper.normalizeToPiperIpa("/′rekərd/"))
+        assertEquals("ɹˈɛkɚd", IpaToPiperMapper.normalizeToPiperIpa("/ʹrekərd/"))
+    }
+
+    @Test
+    fun optionalPhonemeParentheses_strippedCleanly() {
+        val recordOpt = IpaToPiperMapper.normalizeToPiperIpa("/ˈrekɔː(r)d/")
+        assertEquals("ɹˈɛkɔːɹd", recordOpt)
+        assertFalse(recordOpt.contains('('))
+        assertFalse(recordOpt.contains(')'))
+
+        val facultyOpt = IpaToPiperMapper.normalizeToPiperIpa("/ˈfæk(ə)lti/")
+        assertEquals("fˈækəlti", facultyOpt)
+    }
+
+    @Test
+    fun colonNormalization_preservesSentenceColonsAndConvertsVowelLength() {
+        // Sentence colons followed by whitespace or EOL remain ':'
+        assertEquals("sˈʌmɚi: tˈɛst", IpaToPiperMapper.normalizeToPiperIpa("sˈʌmɚi: tˈɛst"))
+        assertEquals("sˈʌmɚi:", IpaToPiperMapper.normalizeToPiperIpa("sˈʌmɚi:"))
+
+        // Textbook vowel length colons inside IPA words still convert to 'ː'
+        assertEquals("kˈɑːd", IpaToPiperMapper.normalizeToPiperIpa("/ˈkɑ:d/"))
+        assertEquals("biː", IpaToPiperMapper.normalizeToPiperIpa("/bi:/"))
+    }
+
+    @Test
     fun tokenize_reportsUnsupportedCodePointsAndWrapsBosEos() {
         val map = mapOf(
             "_" to listOf(0),

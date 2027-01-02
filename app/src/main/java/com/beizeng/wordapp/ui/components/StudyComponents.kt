@@ -6,7 +6,8 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -36,6 +38,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.core.DiffCharState
 import com.beizeng.wordapp.core.SrsEngine
@@ -43,6 +46,7 @@ import com.beizeng.wordapp.model.StudyMode
 import com.beizeng.wordapp.model.WordCard
 import com.beizeng.wordapp.model.WordStatus
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -123,6 +127,11 @@ fun SwipeableStudyCard(
     hasNextCard: Boolean = true,
     promotedFromSwipe: Boolean = false,
     accentColor: Color = WordAppTheme.palette.learn,
+    onAccentColor: Color = when (accentColor) {
+        WordAppTheme.palette.review -> WordAppTheme.palette.onReview
+        WordAppTheme.palette.ok -> WordAppTheme.palette.onOk
+        else -> WordAppTheme.palette.onLearn
+    },
     leftLabel: String = "下一词",
     rightLabel: String = "上一词",
     onPhaseChange: (DeckPhase) -> Unit = {},
@@ -138,6 +147,10 @@ fun SwipeableStudyCard(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
 
+    val currentOnSwipeLeft by rememberUpdatedState(onSwipeLeft)
+    val currentOnSwipeRight by rememberUpdatedState(onSwipeRight)
+    val currentOnPhaseChange by rememberUpdatedState(onPhaseChange)
+
     var containerWidthPx by remember { mutableFloatStateOf(with(density) { 360.dp.toPx() }) }
     val minThreshPx = with(density) { 64.dp.toPx() }
     val maxThreshPx = with(density) { 128.dp.toPx() }
@@ -151,6 +164,7 @@ fun SwipeableStudyCard(
     var isDragging by remember(cardKey) { mutableStateOf(false) }
     var rawDragX by remember(cardKey) { mutableFloatStateOf(0f) }
     val settleOffsetX = remember(cardKey) { Animatable(0f) }
+    var settleJob by remember(cardKey) { mutableStateOf<Job?>(null) }
     val currentOffsetX = if (isDragging) rawDragX else settleOffsetX.value
 
     val cardAlpha = remember(cardKey) { Animatable(if (promotedFromSwipe) 1f else 0.78f) }
@@ -159,8 +173,15 @@ fun SwipeableStudyCard(
     var isDismissing by remember(cardKey) { mutableStateOf(false) }
     var crossedThreshold by remember(cardKey) { mutableStateOf(false) }
 
+    DisposableEffect(cardKey) {
+        onDispose {
+            settleJob?.cancel()
+            settleJob = null
+        }
+    }
+
     LaunchedEffect(cardKey) {
-        onPhaseChange(DeckPhase.IDLE)
+        currentOnPhaseChange(DeckPhase.IDLE)
         if (!promotedFromSwipe) {
             launch {
                 cardAlpha.animateTo(1f, tween(durationMillis = 150, easing = FastOutSlowInEasing))
@@ -231,18 +252,62 @@ fun SwipeableStudyCard(
                 .pointerInput(cardKey, swipeEnabled, containerWidthPx) {
                     if (!swipeEnabled) return@pointerInput
                     val velocityTracker = VelocityTracker()
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            if (isDismissing) return@detectHorizontalDragGestures
-                            velocityTracker.resetTracking()
-                            crossedThreshold = false
-                            rawDragX = settleOffsetX.value
-                            isDragging = true
-                            onPhaseChange(DeckPhase.DRAGGING)
-                        },
-                        onHorizontalDrag = { change, dragAmount ->
-                            if (isDismissing) return@detectHorizontalDragGestures
-                            change.consume()
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (isDismissing) return@awaitEachGesture
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var dragLocked = false
+                        val pointerId = down.id
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed || change.isConsumed) break
+                            val delta = change.positionChange()
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            val absX = abs(totalDx)
+                            val absY = abs(totalDy)
+                            if (absY > touchSlop && absY >= absX) {
+                                // Vertical scroll gesture: yield to inner verticalScroll
+                                return@awaitEachGesture
+                            }
+                            if (absX > touchSlop && absX > absY) {
+                                dragLocked = true
+                                change.consume()
+                                settleJob?.cancel()
+                                settleJob = null
+                                velocityTracker.resetTracking()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                crossedThreshold = false
+                                rawDragX = (settleOffsetX.value + delta.x).coerceIn(-flyOutX, flyOutX)
+                                isDragging = true
+                                currentOnPhaseChange(DeckPhase.DRAGGING)
+                                break
+                            }
+                        }
+
+                        if (!dragLocked) return@awaitEachGesture
+
+                        var cancelled = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                cancelled = true
+                                break
+                            }
+                            if (!change.pressed) break
+                            if (isDismissing) {
+                                cancelled = true
+                                break
+                            }
+                            val dragAmount = change.positionChange().x
+                            if (dragAmount != 0f) {
+                                change.consume()
+                            }
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
                             val nextX = (rawDragX + dragAmount).coerceIn(-flyOutX, flyOutX)
                             val nowCrossed = abs(nextX) >= commitThresholdPx
@@ -251,70 +316,73 @@ fun SwipeableStudyCard(
                             }
                             crossedThreshold = nowCrossed
                             rawDragX = nextX
-                        },
-                        onDragCancel = {
-                            if (isDismissing) return@detectHorizontalDragGestures
-                            val startX = rawDragX
-                            isDragging = false
-                            onPhaseChange(DeckPhase.SETTLING)
-                            scope.launch {
+                        }
+
+                        if (isDismissing) return@awaitEachGesture
+                        val startX = rawDragX
+                        isDragging = false
+
+                        if (cancelled) {
+                            currentOnPhaseChange(DeckPhase.SETTLING)
+                            settleJob?.cancel()
+                            settleJob = scope.launch {
                                 settleOffsetX.snapTo(startX)
                                 settleOffsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
-                                onPhaseChange(DeckPhase.IDLE)
+                                currentOnPhaseChange(DeckPhase.IDLE)
                             }
-                        },
-                        onDragEnd = {
-                            if (isDismissing) return@detectHorizontalDragGestures
-                            val vx = velocityTracker.calculateVelocity().x
-                            val startX = rawDragX
-                            isDragging = false
-                            val commitRight = startX > commitThresholdPx || (vx > flickVelThresholdPxPerSec && startX > minFlickDispPx)
-                            val commitLeft = startX < -commitThresholdPx || (vx < -flickVelThresholdPxPerSec && startX < -minFlickDispPx)
+                            return@awaitEachGesture
+                        }
 
-                            when {
-                                commitRight -> {
-                                    isDismissing = true
-                                    onPhaseChange(DeckPhase.SETTLING)
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    scope.launch {
-                                        settleOffsetX.snapTo(startX)
-                                        launch {
-                                            cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
-                                        }
-                                        settleOffsetX.animateTo(
-                                            flyOutX,
-                                            animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
-                                        )
-                                        onSwipeRight()
+                        val vx = velocityTracker.calculateVelocity().x
+                        val commitRight = startX > commitThresholdPx || (vx > flickVelThresholdPxPerSec && startX > minFlickDispPx)
+                        val commitLeft = startX < -commitThresholdPx || (vx < -flickVelThresholdPxPerSec && startX < -minFlickDispPx)
+
+                        when {
+                            commitRight -> {
+                                isDismissing = true
+                                currentOnPhaseChange(DeckPhase.SETTLING)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                settleJob?.cancel()
+                                settleJob = scope.launch {
+                                    settleOffsetX.snapTo(startX)
+                                    launch {
+                                        cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
                                     }
-                                }
-                                commitLeft -> {
-                                    isDismissing = true
-                                    onPhaseChange(DeckPhase.SETTLING)
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    scope.launch {
-                                        settleOffsetX.snapTo(startX)
-                                        launch {
-                                            cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
-                                        }
-                                        settleOffsetX.animateTo(
-                                            -flyOutX,
-                                            animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
-                                        )
-                                        onSwipeLeft()
-                                    }
-                                }
-                                else -> {
-                                    onPhaseChange(DeckPhase.SETTLING)
-                                    scope.launch {
-                                        settleOffsetX.snapTo(startX)
-                                        settleOffsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
-                                        onPhaseChange(DeckPhase.IDLE)
-                                    }
+                                    settleOffsetX.animateTo(
+                                        flyOutX,
+                                        animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
+                                    )
+                                    currentOnSwipeRight()
                                 }
                             }
-                        },
-                    )
+                            commitLeft -> {
+                                isDismissing = true
+                                currentOnPhaseChange(DeckPhase.SETTLING)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                settleJob?.cancel()
+                                settleJob = scope.launch {
+                                    settleOffsetX.snapTo(startX)
+                                    launch {
+                                        cardAlpha.animateTo(0f, tween(175, easing = FastOutLinearInEasing))
+                                    }
+                                    settleOffsetX.animateTo(
+                                        -flyOutX,
+                                        animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing)
+                                    )
+                                    currentOnSwipeLeft()
+                                }
+                            }
+                            else -> {
+                                currentOnPhaseChange(DeckPhase.SETTLING)
+                                settleJob?.cancel()
+                                settleJob = scope.launch {
+                                    settleOffsetX.snapTo(startX)
+                                    settleOffsetX.animateTo(0f, spring(dampingRatio = 0.76f, stiffness = 460f))
+                                    currentOnPhaseChange(DeckPhase.IDLE)
+                                }
+                            }
+                        }
+                    }
                 }
                 .graphicsLayer {
                     translationX = currentOffsetX
@@ -351,7 +419,7 @@ fun SwipeableStudyCard(
                         text = if (isRightDrag) rightLabel else leftLabel,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                        color = onAccentColor,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
                 }
@@ -557,9 +625,16 @@ fun SpellingPromptBlock(
     speechLang: String,
     onSubmit: (String) -> Unit,
     onGiveUp: () -> Unit,
+    typed: String? = null,
+    onTypedChange: ((String) -> Unit)? = null,
+    audioOwner: AudioOwner = AudioOwner.STUDY,
 ) {
     val palette = WordAppTheme.palette
-    var typed by remember(card.id) { mutableStateOf("") }
+    var internalTyped by remember(card.id) { mutableStateOf("") }
+    val currentTyped = typed ?: internalTyped
+    val setTyped: (String) -> Unit = { next ->
+        if (onTypedChange != null) onTypedChange(next) else internalTyped = next
+    }
     var hintLevel by remember(card.id) { mutableIntStateOf(0) }
 
     val maskHint = remember(card.word, hintLevel) {
@@ -590,14 +665,14 @@ fun SpellingPromptBlock(
         val firstPron = card.effectivePronunciations().firstOrNull()
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(
-                onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = false) },
+                onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = false, owner = audioOwner) },
                 shape = RoundedCornerShape(999.dp),
             ) {
                 Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(5.dp))
                 Text("听发音")
             }
-            TextButton(onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = true) }) {
+            TextButton(onClick = { speechEngine.speakPronunciation(card.word, firstPron, slow = true, owner = audioOwner) }) {
                 Text("慢读")
             }
             TextButton(onClick = { hintLevel = (hintLevel + 1).coerceAtMost(2) }) {
@@ -615,13 +690,13 @@ fun SpellingPromptBlock(
         }
 
         OutlinedTextField(
-            value = typed,
-            onValueChange = { typed = it },
+            value = currentTyped,
+            onValueChange = setTyped,
             singleLine = true,
             placeholder = { Text("输入英文拼写...") },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = {
-                if (typed.isNotBlank()) onSubmit(typed)
+                if (currentTyped.isNotBlank()) onSubmit(currentTyped)
             }),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
@@ -635,8 +710,8 @@ fun SpellingPromptBlock(
                 Text("看答案")
             }
             Button(
-                onClick = { onSubmit(typed) },
-                enabled = typed.isNotBlank(),
+                onClick = { onSubmit(currentTyped) },
+                enabled = currentTyped.isNotBlank(),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(1.5f),
             ) {
@@ -867,6 +942,11 @@ fun NextCardFrontPreview(
     statusColor: Color,
     studyMode: StudyMode,
     speechLang: String,
+    onStatusColor: Color = when (statusColor) {
+        WordAppTheme.palette.review -> WordAppTheme.palette.onReview
+        WordAppTheme.palette.ok -> WordAppTheme.palette.onOk
+        else -> WordAppTheme.palette.onLearn
+    },
 ) {
     val palette = WordAppTheme.palette
     val prons = remember(card.id, card.pronunciations, card.phonetic) { card.effectivePronunciations() }
@@ -902,13 +982,34 @@ fun NextCardFrontPreview(
             verticalArrangement = Arrangement.Center,
         ) {
             when (studyMode) {
-                StudyMode.ZH_TO_EN, StudyMode.SPELL -> {
+                StudyMode.ZH_TO_EN -> {
                     Text(
                         text = card.meaning,
                         style = MaterialTheme.typography.headlineSmall,
                         color = palette.text,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    )
+                    Spacer(Modifier.height(32.dp))
+                    Text(
+                        text = "点卡片核对英文 · 左右滑翻看词卡（不计评定）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted.copy(alpha = 0.7f),
+                    )
+                }
+                StudyMode.SPELL -> {
+                    Text(
+                        text = card.meaning,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.text,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    Text(
+                        text = "拼写默写 · 下一词",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted.copy(alpha = 0.7f),
                     )
                 }
                 StudyMode.LISTEN -> {
@@ -922,10 +1023,16 @@ fun NextCardFrontPreview(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = null,
-                            tint = Color.White,
+                            tint = onStatusColor,
                             modifier = Modifier.size(28.dp),
                         )
                     }
+                    Spacer(Modifier.height(20.dp))
+                    Text(
+                        text = "听音辨词 · 下一词",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted.copy(alpha = 0.7f),
+                    )
                 }
                 StudyMode.EN_TO_ZH, StudyMode.QUIZ -> {
                     Text(
@@ -983,7 +1090,7 @@ fun NextCardFrontPreview(
                     }
                     Spacer(Modifier.height(36.dp))
                     Text(
-                        text = "点卡片看释义 · 左右滑翻看词卡（不计评定）",
+                        text = if (studyMode == StudyMode.QUIZ) "四选一 · 下一词" else "点卡片看释义 · 左右滑翻看词卡（不计评定）",
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.muted.copy(alpha = 0.7f),
                     )

@@ -93,6 +93,7 @@ fun PhoneticPillsRow(
                     modifier = Modifier.combinedClickable(
                         onClick = {
                             selectedPronIndex = idx
+                            contrastPlayingIndex = null
                             speechEngine.speakPronunciation(card.word, pron, slow = false, owner = audioOwner)
                         },
                         onLongClick = {
@@ -104,6 +105,7 @@ fun PhoneticPillsRow(
                                     onStepIndex = { step -> contrastPlayingIndex = step },
                                 )
                             } else {
+                                contrastPlayingIndex = null
                                 speechEngine.speakPronunciation(card.word, pron, slow = true, owner = audioOwner)
                             }
                         },
@@ -116,7 +118,7 @@ fun PhoneticPillsRow(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = "朗读该读音（多音词长按对比听）",
-                            tint = if (isPlaying) Color.White else palette.learn,
+                            tint = if (isPlaying) palette.onLearn else palette.learn,
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(5.dp))
@@ -125,14 +127,14 @@ fun PhoneticPillsRow(
                                 text = pron.pos,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isPlaying) Color.White else palette.review,
+                                color = if (isPlaying) palette.onLearn else palette.review,
                             )
                             Spacer(Modifier.width(4.dp))
                         }
                         Text(
                             text = ipa.ifBlank { card.word },
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (isPlaying) Color.White else palette.text,
+                            color = if (isPlaying) palette.onLearn else palette.text,
                         )
                     }
                 }
@@ -145,6 +147,7 @@ fun PhoneticPillsRow(
                 shape = RoundedCornerShape(999.dp),
                 color = palette.surfaceSubtle,
                 modifier = Modifier.clickable {
+                    contrastPlayingIndex = null
                     speechEngine.speakPronunciation(card.word, targetPron, slow = true, owner = audioOwner)
                 },
             ) {
@@ -175,6 +178,7 @@ fun WordDetailsSection(
     onLookupRelatedWord: (suspend (String) -> WordCard?)? = null,
     onSelectRelatedWord: ((WordCard) -> Unit)? = null,
     compact: Boolean = false,
+    audioOwner: AudioOwner = AudioOwner.STUDY,
     modifier: Modifier = Modifier,
 ) {
     val palette = WordAppTheme.palette
@@ -288,7 +292,7 @@ fun WordDetailsSection(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(palette.surfaceSubtle.copy(alpha = 0.72f))
-                            .clickable { speechEngine.speakSentence(ex.en) }
+                            .clickable { speechEngine.speakSentence(ex.en, owner = audioOwner) }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.Top,
@@ -339,7 +343,7 @@ fun WordDetailsSection(
                                 Surface(
                                     shape = RoundedCornerShape(9.dp),
                                     color = palette.learnSoft.copy(alpha = 0.6f),
-                                    modifier = Modifier.clickable { speechEngine.speakSentence(col.phrase) },
+                                    modifier = Modifier.clickable { speechEngine.speakSentence(col.phrase, owner = audioOwner) },
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -380,11 +384,11 @@ fun WordDetailsSection(
                 }
 
                 if (card.derivatives.isNotEmpty()) {
-                    RelatedWordsBlock("派生", card.derivatives, speechEngine, onLookupRelatedWord, onSelectRelatedWord)
+                    RelatedWordsBlock("派生", card.derivatives, speechEngine, audioOwner, onLookupRelatedWord, onSelectRelatedWord)
                 }
 
                 if (card.synonyms.isNotEmpty()) {
-                    RelatedWordsBlock("近义", card.synonyms, speechEngine, onLookupRelatedWord, onSelectRelatedWord)
+                    RelatedWordsBlock("近义", card.synonyms, speechEngine, audioOwner, onLookupRelatedWord, onSelectRelatedWord)
                 }
             }
         }
@@ -397,6 +401,7 @@ private fun RelatedWordsBlock(
     title: String,
     items: List<com.beizeng.wordapp.model.RelatedWordEntry>,
     speechEngine: SpeechEngine,
+    audioOwner: AudioOwner,
     onLookupRelatedWord: (suspend (String) -> WordCard?)?,
     onSelectRelatedWord: ((WordCard) -> Unit)?,
 ) {
@@ -413,7 +418,7 @@ private fun RelatedWordsBlock(
                     shape = RoundedCornerShape(9.dp),
                     color = palette.surfaceSubtle,
                     modifier = Modifier.clickable {
-                        speechEngine.speakPronunciation(rel.word, null, owner = AudioOwner.PREVIEW)
+                        speechEngine.speakPronunciation(rel.word, null, owner = audioOwner)
                         if (onLookupRelatedWord != null && onSelectRelatedWord != null) {
                             scope.launch {
                                 onLookupRelatedWord(rel.word)?.let { found ->

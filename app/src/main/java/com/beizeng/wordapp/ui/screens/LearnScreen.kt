@@ -18,7 +18,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -78,9 +77,11 @@ fun LearnScreen(
     val studyMode = StudyMode.fromId(settings.studyMode)
     val learnOrder = LearnOrder.fromId(settings.learnOrder)
 
-    var sessionSeed by remember { mutableIntStateOf(0) }
+    var reloadTrigger by remember { mutableIntStateOf(0) }
     var extraAllowance by remember { mutableIntStateOf(0) }
-    var drillWordIds by remember { mutableStateOf<List<String>?>(null) }
+    var isDrillMode by remember { mutableStateOf(false) }
+    var pendingDrillIds by remember { mutableStateOf<List<String>?>(null) }
+    var lastLoadedDateKey by remember { mutableStateOf(state.todayKey) }
     var isLoadingSession by remember { mutableStateOf(true) }
 
     var queue by remember { mutableStateOf<List<LearnSessionItem>>(emptyList()) }
@@ -122,7 +123,7 @@ fun LearnScreen(
             PersistedStudySession(
                 sessionKey = "learn",
                 bookId = activeBookId,
-                scope = if (drillWordIds != null) "drill" else "default",
+                scope = if (isDrillMode) "drill" else "default",
                 dateKey = state.todayKey,
                 initialCount = initCount,
                 completedCount = nextCompleted,
@@ -134,19 +135,38 @@ fun LearnScreen(
         )
     }
 
+    // Automatically reload if midnight passes while Learn screen is on empty/completed summary
+    LaunchedEffect(state.todayKey, state.ready) {
+        if (state.ready && state.todayKey != lastLoadedDateKey && queue.isEmpty() && !isLoadingSession) {
+            isDrillMode = false
+            pendingDrillIds = null
+            extraAllowance = 0
+            reloadTrigger++
+        }
+    }
+
     // Restore persisted Room session on entry / tab switch / process restart, or initialize fresh batch!
-    LaunchedEffect(state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
+    LaunchedEffect(state.activeBook?.id, reloadTrigger, state.ready) {
         if (!state.ready) return@LaunchedEffect
         val activeBookId = state.activeBook?.id
         if (activeBookId == null) {
             queue = emptyList()
+            isDrillMode = false
+            pendingDrillIds = null
+            extraAllowance = 0
+            lastLoadedDateKey = state.todayKey
             isLoadingSession = false
             return@LaunchedEffect
         }
         isLoadingSession = true
         speechEngine.stopForegroundIfActive()
 
-        val restored = if (sessionSeed == 0 && extraAllowance == 0 && drillWordIds == null) {
+        val drillToStart = pendingDrillIds
+        pendingDrillIds = null
+        val allowance = extraAllowance
+        extraAllowance = 0
+
+        val restored = if (reloadTrigger == 0 && allowance == 0 && drillToStart == null) {
             onLoadPersistedSession()?.takeIf {
                 it.bookId == activeBookId && it.dateKey == state.todayKey && it.items.isNotEmpty()
             }
@@ -163,10 +183,9 @@ fun LearnScreen(
                 initialSessionCount = max(restored.initialCount, validItems.size + restored.completedCount)
                 completedCount = restored.completedCount
                 missedWordIds = restored.missedWordIds
+                missedCardsForSummary = emptyList()
                 sessionStartedAt = restored.startedAt
-                if (restored.scope == "drill") {
-                    drillWordIds = validItems.map { it.wordId }
-                }
+                isDrillMode = restored.scope == "drill"
                 cardStepCounter = 0
                 lastGradedStep = -1
                 deckPhase = DeckPhase.IDLE
@@ -175,6 +194,7 @@ fun LearnScreen(
                 revealed = false
                 pickedQuizWord = null
                 typedSpelling = ""
+                lastLoadedDateKey = state.todayKey
                 isLoadingSession = false
                 return@LaunchedEffect
             } else {
@@ -182,10 +202,12 @@ fun LearnScreen(
             }
         }
 
-        val targetCards = if (drillWordIds != null) {
-            onLoadWordsByIds(drillWordIds!!)
+        val targetCards = if (drillToStart != null) {
+            isDrillMode = true
+            onLoadWordsByIds(drillToStart)
         } else {
-            val quota = if (extraAllowance > 0) extraAllowance else state.remainingNewToday
+            isDrillMode = false
+            val quota = if (allowance > 0) allowance else state.remainingNewToday
             onLoadNewWords(activeBookId, learnOrder, quota)
         }
         val newQueue = targetCards.map { LearnSessionItem(it.id, 0) }
@@ -203,12 +225,8 @@ fun LearnScreen(
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
+        lastLoadedDateKey = state.todayKey
         isLoadingSession = false
-        if (newQueue.isNotEmpty()) {
-            persistCurrentSession(newQueue, 0, emptySet(), targetCards.size)
-        } else {
-            onClearPersistedSession()
-        }
     }
 
     // 3-Card Deck Prefetch ONLY (current + next + prev) — ZERO 30k-word RAM overhead (P0-03)!
@@ -225,11 +243,14 @@ fun LearnScreen(
     val currentCard = currentItem?.let { deckMap[it.wordId] }
     val nextCard = nextItem?.let { deckMap[it.wordId] }
     val prevCard = prevItem?.let { deckMap[it.wordId] }
+    var spellInput by remember(currentCard?.id, cardStepCounter) { mutableStateOf("") }
 
-    // Load missed word cards only when session completes
+    // Load missed word cards only when session completes; clear if undo empties missedWordIds
     LaunchedEffect(queue.isEmpty(), missedWordIds) {
-        if (queue.isEmpty() && missedWordIds.isNotEmpty()) {
-            missedCardsForSummary = onLoadWordsByIds(missedWordIds.toList())
+        missedCardsForSummary = if (queue.isEmpty() && missedWordIds.isNotEmpty()) {
+            onLoadWordsByIds(missedWordIds.toList())
+        } else {
+            emptyList()
         }
     }
 
@@ -246,7 +267,7 @@ fun LearnScreen(
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
-        if (currentCard != null && (settings.autoSpeak || studyMode == StudyMode.LISTEN)) {
+        if (currentCard != null && ((settings.autoSpeak && studyMode != StudyMode.ZH_TO_EN) || studyMode == StudyMode.LISTEN)) {
             speechEngine.speakPronunciation(
                 word = currentCard.word,
                 pron = currentCard.effectivePronunciations().firstOrNull(),
@@ -263,7 +284,7 @@ fun LearnScreen(
 
     fun browseCard(forward: Boolean) {
         if (queue.size <= 1) return
-        speechEngine.stopAll(AudioOwner.STUDY)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = true
         revealed = false
         pickedQuizWord = null
@@ -283,7 +304,7 @@ fun LearnScreen(
         val card = currentCard ?: return
         lastGradedStep = cardStepCounter
 
-        speechEngine.stopAll(AudioOwner.STUDY)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = false
 
         val actionDateKey = state.todayKey
@@ -305,8 +326,7 @@ fun LearnScreen(
         }
         missedWordIds = nextMissed
 
-        val isDrill = drillWordIds != null
-        val graduatedNow = res.graduated && !isDrill
+        val graduatedNow = res.graduated && !isDrillMode
         val snapId = ++snapshotSeq
 
         if (graduatedNow && res.graduationAction != null) {
@@ -353,7 +373,7 @@ fun LearnScreen(
     fun handleUndo() {
         if (deckPhase != DeckPhase.IDLE) return
         val last = undoStack.lastOrNull() ?: return
-        speechEngine.stopAll(AudioOwner.STUDY)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
         var nextCompleted = completedCount
@@ -374,7 +394,7 @@ fun LearnScreen(
         onShowToast("已撤销上一步")
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxSize().imePadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Compact single-row top bar
             Row(
@@ -389,7 +409,7 @@ fun LearnScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = if (drillWordIds != null) "易错巩固" else "学习新词",
+                        text = if (isDrillMode) "易错巩固" else "学习新词",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = palette.text,
@@ -470,15 +490,15 @@ fun LearnScreen(
                         val extras: List<Pair<String, () -> Unit>> = if (hasMoreUnseen) {
                             listOf(
                                 "+10 新词" to {
-                                    drillWordIds = null
+                                    pendingDrillIds = null
                                     extraAllowance = 10
-                                    sessionSeed++
+                                    reloadTrigger++
                                     Unit
                                 },
                                 "+20 新词" to {
-                                    drillWordIds = null
+                                    pendingDrillIds = null
                                     extraAllowance = 20
-                                    sessionSeed++
+                                    reloadTrigger++
                                     Unit
                                 },
                             )
@@ -493,8 +513,9 @@ fun LearnScreen(
                             missedWords = missedCardsForSummary,
                             onDrillMissed = if (missedCardsForSummary.isNotEmpty()) {
                                 {
-                                    drillWordIds = missedCardsForSummary.map { it.id }
-                                    sessionSeed++
+                                    extraAllowance = 0
+                                    pendingDrillIds = missedCardsForSummary.map { it.id }
+                                    reloadTrigger++
                                 }
                             } else null,
                             primaryActionLabel = if (state.dueAllCount > 0) "去复习 (${state.dueAllCount})" else "返回概览",
@@ -521,6 +542,7 @@ fun LearnScreen(
                         hasNextCard = nextCard != null,
                         promotedFromSwipe = promotedFromSwipe,
                         accentColor = palette.learn,
+                        onAccentColor = palette.onLearn,
                         leftLabel = "下一词",
                         rightLabel = "上一词",
                         onPhaseChange = { deckPhase = it },
@@ -533,6 +555,7 @@ fun LearnScreen(
                                     card = nc,
                                     statusLabel = "第 ${nStage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
                                     statusColor = palette.learn,
+                                    onStatusColor = palette.onLearn,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
                                 )
@@ -545,6 +568,7 @@ fun LearnScreen(
                                     card = pc,
                                     statusLabel = "第 ${pStage + 1}/$totalStages 轮 · ${state.activeBook?.name.orEmpty()}",
                                     statusColor = palette.learn,
+                                    onStatusColor = palette.onLearn,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
                                 )
@@ -675,9 +699,12 @@ fun LearnScreen(
                                                             )
                                                         },
                                                         modifier = Modifier.size(62.dp),
-                                                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.learn),
+                                                        colors = IconButtonDefaults.filledIconButtonColors(
+                                                            containerColor = palette.learn,
+                                                            contentColor = palette.onLearn,
+                                                        ),
                                                     ) {
-                                                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = Color.White, modifier = Modifier.size(28.dp))
+                                                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = palette.onLearn, modifier = Modifier.size(28.dp))
                                                     }
                                                     FilledTonalButton(
                                                         onClick = {
@@ -707,6 +734,9 @@ fun LearnScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    typed = spellInput,
+                                                    onTypedChange = { spellInput = it },
+                                                    audioOwner = AudioOwner.STUDY,
                                                     onSubmit = { ans ->
                                                         typedSpelling = ans
                                                         revealed = true
@@ -763,6 +793,7 @@ fun LearnScreen(
                                             speechEngine = speechEngine,
                                             onLookupRelatedWord = onLookupRelatedWord,
                                             onSelectRelatedWord = { detailJumpCard = it },
+                                            audioOwner = AudioOwner.STUDY,
                                         )
                                         Spacer(Modifier.height(8.dp))
                                     }
@@ -776,7 +807,7 @@ fun LearnScreen(
                 val effectiveGap = minOf(SrsEngine.calcLearnSessionGap(stage, settings.intervalMultiplier), remainingOther)
                 val isFinalStage = (stage + 1) >= totalStages
                 val rememberSub = when {
-                    isFinalStage -> if (drillWordIds != null) "通过本词" else "明日复习"
+                    isFinalStage -> if (isDrillMode) "通过本词" else "明日复习"
                     effectiveGap <= 0 -> "本轮再练"
                     else -> "+${effectiveGap}词后再见"
                 }
@@ -797,23 +828,44 @@ fun LearnScreen(
                                 Button(
                                     enabled = deckPhase == DeckPhase.IDLE,
                                     onClick = {
-                                        revealed = true
-                                        speechEngine.playChime("flip")
-                                        if (studyMode == StudyMode.ZH_TO_EN) {
-                                            speechEngine.speakPronunciation(
-                                                word = currentCard.word,
-                                                pron = currentCard.effectivePronunciations().firstOrNull(),
-                                                owner = AudioOwner.STUDY,
-                                            )
+                                        if (studyMode == StudyMode.SPELL) {
+                                            val ans = spellInput.trim()
+                                            typedSpelling = ans
+                                            revealed = true
+                                            if (ans.isNotEmpty()) {
+                                                speechEngine.playChime(
+                                                    if (ans.equals(currentCard.word.trim(), ignoreCase = true)) "good" else "again"
+                                                )
+                                            } else {
+                                                speechEngine.playChime("flip")
+                                            }
+                                        } else {
+                                            revealed = true
+                                            speechEngine.playChime("flip")
+                                            if (studyMode == StudyMode.ZH_TO_EN) {
+                                                speechEngine.speakPronunciation(
+                                                    word = currentCard.word,
+                                                    pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                    owner = AudioOwner.STUDY,
+                                                )
+                                            }
                                         }
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.learn,
+                                        contentColor = palette.onLearn,
+                                    ),
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                 ) {
                                     Text(
-                                        text = if (studyMode == StudyMode.ZH_TO_EN) "显示英文与发音" else "查看释义与例句",
-                                        color = Color.White,
+                                        text = when {
+                                            studyMode == StudyMode.SPELL && spellInput.isNotBlank() -> "提交拼写"
+                                            studyMode == StudyMode.SPELL -> "跳过看答案"
+                                            studyMode == StudyMode.ZH_TO_EN -> "显示英文与发音"
+                                            else -> "查看释义与例句"
+                                        },
+                                        color = palette.onLearn,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
@@ -842,14 +894,17 @@ fun LearnScreen(
                                     Button(
                                         enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleLearnOutcome(LearnOutcome.REMEMBER) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.learn,
+                                            contentColor = palette.onLearn,
+                                        ),
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.weight(1.45f).fillMaxHeight().heightIn(min = 52.dp),
                                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("记住了", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
-                                            Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.88f), maxLines = 1)
+                                            Text("记住了", color = palette.onLearn, fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(rememberSub, style = MaterialTheme.typography.labelSmall, color = palette.onLearn.copy(alpha = 0.85f), maxLines = 1)
                                         }
                                     }
 
@@ -867,7 +922,7 @@ fun LearnScreen(
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                             Text("早会了", fontWeight = FontWeight.Bold, maxLines = 1)
                                             Text(
-                                                if (drillWordIds != null) "跳过" else "30天后",
+                                                if (isDrillMode) "跳过" else "30天后",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = palette.ok.copy(alpha = 0.8f),
                                                 maxLines = 1,

@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,9 +17,9 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -37,6 +38,7 @@ import com.beizeng.wordapp.ui.components.WordEditDialog
 import com.beizeng.wordapp.ui.screens.*
 import com.beizeng.wordapp.ui.theme.BeizengWordTheme
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import kotlinx.coroutines.flow.collectLatest
 
 private enum class AppTab(val label: String, val icon: ImageVector) {
     DASHBOARD("概览", Icons.Rounded.Home),
@@ -88,8 +90,13 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     val palette = WordAppTheme.palette
     val context = LocalContext.current
 
-    var currentTab by remember { mutableStateOf(AppTab.DASHBOARD) }
-    var reviewHardOnly by remember { mutableStateOf(false) }
+    var currentTabName by rememberSaveable { mutableStateOf(AppTab.DASHBOARD.name) }
+    val currentTab = AppTab.entries.firstOrNull { it.name == currentTabName } ?: AppTab.DASHBOARD
+    var reviewHardOnly by rememberSaveable { mutableStateOf(false) }
+
+    BackHandler(enabled = currentTab != AppTab.DASHBOARD) {
+        currentTabName = AppTab.DASHBOARD.name
+    }
 
     var showSearch by remember { mutableStateOf(false) }
     var showWalkman by remember { mutableStateOf(false) }
@@ -120,7 +127,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
     }
 
     LaunchedEffect(Unit) {
-        vm.toastEvents.collect { msg ->
+        vm.toastEvents.collectLatest { msg ->
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
         }
@@ -148,7 +155,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                             selected = selected,
                             onClick = {
                                 if (tab == AppTab.REVIEW) reviewHardOnly = false
-                                currentTab = tab
+                                currentTabName = tab.name
                                 vm.refreshToday()
                             },
                             colors = NavigationBarItemDefaults.colors(
@@ -173,7 +180,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                                         if (badgeCount > 0) {
                                             Badge(
                                                 containerColor = if (tab == AppTab.LEARN) palette.learn else palette.review,
-                                                contentColor = Color.White,
+                                                contentColor = if (tab == AppTab.LEARN) palette.onLearn else palette.onReview,
                                             ) {
                                                 Text(if (badgeCount > 99) "99+" else "$badgeCount")
                                             }
@@ -194,6 +201,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
         ) {
             if (!state.ready) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -208,15 +216,15 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         state = state,
                         walkmanPlaying = walkmanState.isPlaying,
                         onSelectBook = vm::selectBook,
-                        onGoLearn = { currentTab = AppTab.LEARN },
+                        onGoLearn = { currentTabName = AppTab.LEARN.name },
                         onGoReview = { hardOnly ->
                             reviewHardOnly = hardOnly
-                            currentTab = AppTab.REVIEW
+                            currentTabName = AppTab.REVIEW.name
                         },
                         onOpenSearch = { showSearch = true },
                         onOpenWalkman = { openWalkmanSafely() },
                         onOpenImport = { showImport = true },
-                        onGoSettings = { currentTab = AppTab.SETTINGS },
+                        onGoSettings = { currentTabName = AppTab.SETTINGS.name },
                     )
 
                     AppTab.LEARN -> LearnScreen(
@@ -236,12 +244,12 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         onEditCard = { editingCard = it },
                         onCommitLearnGraduation = vm::commitLearnGraduation,
                         onUndoLearnGraduation = vm::undoLearnGraduation,
-                        onGoDashboard = { currentTab = AppTab.DASHBOARD },
+                        onGoDashboard = { currentTabName = AppTab.DASHBOARD.name },
                         onGoReview = {
                             reviewHardOnly = false
-                            currentTab = AppTab.REVIEW
+                            currentTabName = AppTab.REVIEW.name
                         },
-                        onGoBooks = { currentTab = AppTab.BOOKS },
+                        onGoBooks = { currentTabName = AppTab.BOOKS.name },
                         onShowToast = vm::showToast,
                     )
 
@@ -254,24 +262,27 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         onLoadDueWords = vm::loadDueWordsForReview,
                         onLoadQuizChoices = vm::loadQuizChoices,
                         onLookupRelatedWord = vm::findWordByExactText,
-                        onLoadPersistedSession = { vm.getStudySession("review") },
+                        onLoadPersistedSession = vm::getStudySession,
+                        onLoadLatestReviewSession = vm::getLatestActiveReviewSession,
                         onSavePersistedSession = vm::saveStudySession,
-                        onClearPersistedSession = { vm.clearStudySession("review") },
+                        onClearPersistedSession = vm::clearStudySession,
                         onChangeStudyMode = { mode -> vm.updateSettings { it.copy(studyMode = mode.id) } },
                         onToggleStar = vm::toggleStar,
                         onSaveNote = vm::updateNote,
                         onEditCard = { editingCard = it },
                         onCommitReviewAttempt = vm::commitReviewAttempt,
                         onUndoReviewAttempt = vm::undoReviewAttempt,
-                        onGoDashboard = { currentTab = AppTab.DASHBOARD },
-                        onGoLearn = { currentTab = AppTab.LEARN },
+                        onGoDashboard = { currentTabName = AppTab.DASHBOARD.name },
+                        onGoLearn = { currentTabName = AppTab.LEARN.name },
                         onShowToast = vm::showToast,
                     )
 
                     AppTab.BOOKS -> BooksScreen(
                         state = state,
                         speechEngine = vm.speechEngine,
-                        pagingProvider = vm::bookWordsPagingFlow,
+                        pagingFlow = vm.bookWordsPagingFlow,
+                        onQueryChanged = vm::setBookPagingQuery,
+                        onObserveWordById = vm::observeWordById,
                         onLoadWordDetail = vm::getWordById,
                         onLookupRelatedWord = vm::findWordByExactText,
                         onGetFilteredWordIds = vm::getFilteredBookWordIds,
@@ -282,7 +293,7 @@ private fun BeizengWordAppRoot(vm: MainViewModel) {
                         onRenameBook = vm::renameBook,
                         onResetBookProgress = vm::resetBookProgress,
                         onDeleteBook = vm::deleteBook,
-                        onOpenAddWord = { addingNewWord = true },
+                        onOpenAddWord = { if (state.activeBook != null) addingNewWord = true },
                         onOpenEditWord = { editingCard = it },
                         onToggleStar = vm::toggleStar,
                         onDeleteWord = vm::deleteWord,

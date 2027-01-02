@@ -13,6 +13,9 @@ interface WordDao {
     @Query("SELECT * FROM books ORDER BY createdAt ASC")
     suspend fun getAllBooks(): List<WordBookEntity>
 
+    @Query("SELECT * FROM books WHERE id = :bookId LIMIT 1")
+    suspend fun getBookById(bookId: String): WordBookEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertBook(book: WordBookEntity)
 
@@ -88,6 +91,9 @@ interface WordDao {
     @Query("SELECT * FROM words WHERE id = :wordId LIMIT 1")
     suspend fun getWordById(wordId: String): WordCardEntity?
 
+    @Query("SELECT * FROM words WHERE id = :wordId LIMIT 1")
+    fun observeWordById(wordId: String): Flow<WordCardEntity?>
+
     @Query("SELECT * FROM words WHERE LOWER(word) = LOWER(:wordText) LIMIT 1")
     suspend fun findWordByExactText(wordText: String): WordCardEntity?
 
@@ -104,7 +110,7 @@ interface WordDao {
         """
         SELECT * FROM words
         WHERE status != 'new' AND nextReviewDate IS NOT NULL AND nextReviewDate <= :todayKey
-        ORDER BY nextReviewDate ASC, intervalDays ASC, createdAt ASC
+        ORDER BY nextReviewDate ASC, intervalDays ASC, id ASC
         LIMIT :limit
         """
     )
@@ -114,7 +120,7 @@ interface WordDao {
         """
         SELECT * FROM words
         WHERE status != 'new' AND nextReviewDate IS NOT NULL AND nextReviewDate <= :todayKey
-        ORDER BY lapses DESC, nextReviewDate ASC, createdAt ASC
+        ORDER BY starred DESC, lapses DESC, intervalDays ASC, nextReviewDate ASC, id ASC
         LIMIT :limit
         """
     )
@@ -134,7 +140,7 @@ interface WordDao {
         """
         SELECT * FROM words
         WHERE bookId = :bookId AND status != 'new' AND nextReviewDate IS NOT NULL AND nextReviewDate <= :todayKey
-        ORDER BY nextReviewDate ASC, intervalDays ASC, createdAt ASC
+        ORDER BY nextReviewDate ASC, intervalDays ASC, id ASC
         LIMIT :limit
         """
     )
@@ -144,7 +150,7 @@ interface WordDao {
         """
         SELECT * FROM words
         WHERE bookId = :bookId AND status != 'new' AND nextReviewDate IS NOT NULL AND nextReviewDate <= :todayKey
-        ORDER BY lapses DESC, nextReviewDate ASC, createdAt ASC
+        ORDER BY starred DESC, lapses DESC, intervalDays ASC, nextReviewDate ASC, id ASC
         LIMIT :limit
         """
     )
@@ -164,7 +170,7 @@ interface WordDao {
         """
         SELECT * FROM words
         WHERE status != 'new' AND (starred = 1 OR (lapses >= 2 AND status != 'mastered'))
-        ORDER BY lapses DESC, nextReviewDate ASC, createdAt ASC
+        ORDER BY starred DESC, lapses DESC, intervalDays ASC, nextReviewDate ASC, id ASC
         LIMIT :limit
         """
     )
@@ -186,9 +192,11 @@ interface WordDao {
     @Query(
         """
         SELECT * FROM words
-        WHERE LOWER(word) LIKE :pattern OR LOWER(meaning) LIKE :pattern
-           OR LOWER(note) LIKE :pattern OR LOWER(englishMeaning) LIKE :pattern
-        ORDER BY CASE WHEN LOWER(word) = :exact THEN 0 WHEN LOWER(word) LIKE :prefix THEN 1 ELSE 2 END, createdAt ASC
+        WHERE LOWER(word) LIKE :pattern ESCAPE '\'
+           OR LOWER(meaning) LIKE :pattern ESCAPE '\'
+           OR LOWER(note) LIKE :pattern ESCAPE '\'
+           OR LOWER(englishMeaning) LIKE :pattern ESCAPE '\'
+        ORDER BY CASE WHEN LOWER(word) = :exact THEN 0 WHEN LOWER(word) LIKE :prefix ESCAPE '\' THEN 1 ELSE 2 END, createdAt ASC
         LIMIT :limit
         """
     )
@@ -199,13 +207,13 @@ interface WordDao {
 
     @Query(
         """
-        SELECT * FROM words
-        WHERE id != :excludeId AND (:posPrefix = '' OR LOWER(meaning) LIKE :posPrefix)
+        SELECT id, word, meaning FROM words
+        WHERE id != :excludeId AND (:posPrefix = '' OR LOWER(meaning) LIKE :posPrefix ESCAPE '\')
         ORDER BY RANDOM()
         LIMIT :limit
         """
     )
-    suspend fun sampleQuizDistractors(excludeId: String, posPrefix: String, limit: Int = 12): List<WordCardEntity>
+    suspend fun sampleQuizDistractorsLite(excludeId: String, posPrefix: String, limit: Int = 12): List<QuizDistractorRow>
 
     // --- Full export / backup helpers (called only on background IO when exporting) ---
 
@@ -318,6 +326,15 @@ interface WordDao {
 
     @Query("SELECT * FROM study_sessions WHERE sessionKey = :sessionKey LIMIT 1")
     suspend fun getStudySession(sessionKey: String): StudySessionEntity?
+
+    @Query("SELECT * FROM study_sessions WHERE sessionKey LIKE 'review%' ORDER BY updatedAt DESC")
+    fun observeReviewSessions(): Flow<List<StudySessionEntity>>
+
+    @Query("SELECT * FROM study_sessions WHERE sessionKey LIKE 'review%' ORDER BY updatedAt DESC")
+    suspend fun getReviewSessions(): List<StudySessionEntity>
+
+    @Query("SELECT * FROM study_sessions")
+    suspend fun getAllStudySessions(): List<StudySessionEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStudySession(session: StudySessionEntity)

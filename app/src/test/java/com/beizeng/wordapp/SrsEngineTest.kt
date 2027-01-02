@@ -2,6 +2,7 @@ package com.beizeng.wordapp
 
 import com.beizeng.wordapp.core.DiffCharState
 import com.beizeng.wordapp.core.SrsEngine
+import com.beizeng.wordapp.data.WordRepository
 import com.beizeng.wordapp.model.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -12,6 +13,22 @@ class SrsEngineTest {
     fun calcNextInterval_follows1Point5CeilingSequence() {
         val seq = SrsEngine.getIntervalSequencePreview(1.5, 8)
         assertEquals(listOf(1, 2, 3, 5, 8, 12, 18, 27), seq)
+    }
+
+    @Test
+    fun calcNextInterval_capsAt3650DaysAndHandlesExtremeInputs() {
+        // P1-05 regression: interval must cap at 3650 days so self-exported backups never exceed validator bounds
+        assertEquals(3650, SrsEngine.calcNextInterval(3000, 1.5))
+        assertEquals(3650, SrsEngine.calcNextInterval(3650, 2.0))
+        assertEquals(3650, SrsEngine.calcNextInterval(Int.MAX_VALUE, 2.0))
+        assertEquals(15, SrsEngine.calcNextInterval(10, Double.NaN))
+        assertEquals(15, SrsEngine.calcNextInterval(10, Double.POSITIVE_INFINITY))
+
+        var interval = 1
+        repeat(40) {
+            interval = SrsEngine.calcNextInterval(interval, 2.0)
+        }
+        assertEquals(3650, interval)
     }
 
     @Test
@@ -221,5 +238,61 @@ class SrsEngineTest {
         val heat = SrsEngine.computeActivityHeatmap(logs, "2026-06-02", 30)
         assertEquals(30, heat.size)
         assertEquals(3, heat.last().level) // 25 total -> level 3
+    }
+
+    @Test
+    fun pickLatestActiveReviewSession_andEscapeLikePattern_workAccurately() {
+        // P0-07 & P2 regression: per-scope review session picking and LIKE wildcard escaping
+        val today = "2026-06-02"
+        val item = listOf(PersistedSessionItem("w1", 0, ReviewAttemptType.DUE))
+        val activeBookOther = PersistedStudySession(
+            sessionKey = "review_ACTIVE_BOOK",
+            bookId = "book-other",
+            scope = "ACTIVE_BOOK",
+            dateKey = today,
+            initialCount = 5,
+            completedCount = 1,
+            items = item,
+            missedWordIds = emptySet(),
+            startedAt = 100L,
+            updatedAt = 500L,
+        )
+        val allBooksOlder = activeBookOther.copy(
+            sessionKey = "review_ALL_BOOKS",
+            bookId = "book-other",
+            scope = "ALL_BOOKS",
+            updatedAt = 300L,
+        )
+        val hardNewer = activeBookOther.copy(
+            sessionKey = "review_HARD_WORDS",
+            bookId = null,
+            scope = "HARD_WORDS",
+            updatedAt = 400L,
+        )
+        val staleDay = activeBookOther.copy(
+            sessionKey = "review_DRILL",
+            scope = "DRILL",
+            dateKey = "2026-06-01",
+            updatedAt = 999L,
+        )
+
+        // When activeBook is "book-current", ACTIVE_BOOK session for "book-other" is ignored,
+        // stale yesterday DRILL is ignored, and HARD_WORDS (updatedAt=400) wins over ALL_BOOKS (300).
+        val pickedForCurrent = WordRepository.pickLatestActiveReviewSession(
+            listOf(activeBookOther, allBooksOlder, hardNewer, staleDay),
+            todayKey = today,
+            activeBookId = "book-current",
+        )
+        assertEquals("review_HARD_WORDS", pickedForCurrent?.sessionKey)
+
+        // When activeBook matches "book-other", ACTIVE_BOOK (updatedAt=500) wins.
+        val pickedForOther = WordRepository.pickLatestActiveReviewSession(
+            listOf(activeBookOther, allBooksOlder, hardNewer, staleDay),
+            todayKey = today,
+            activeBookId = "book-other",
+        )
+        assertEquals("review_ACTIVE_BOOK", pickedForOther?.sessionKey)
+
+        assertEquals("100\\%\\_ok\\\\test", WordRepository.escapeLikePattern("100%_ok\\test"))
     }
 }

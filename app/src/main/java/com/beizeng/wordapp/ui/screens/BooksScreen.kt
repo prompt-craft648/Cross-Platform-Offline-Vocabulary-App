@@ -1,10 +1,12 @@
 package com.beizeng.wordapp.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -44,7 +46,7 @@ import com.beizeng.wordapp.ui.theme.WordAppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -69,7 +71,9 @@ private enum class WordSort(val label: String) {
 fun BooksScreen(
     state: MainUiState,
     speechEngine: SpeechEngine,
-    pagingProvider: (bookId: String, filterKey: String, sortKey: String, query: String) -> Flow<PagingData<WordListItemRow>>,
+    pagingFlow: Flow<PagingData<WordListItemRow>>,
+    onQueryChanged: (bookId: String, filterKey: String, sortKey: String, query: String) -> Unit,
+    onObserveWordById: (String) -> Flow<WordCard?>,
     onLoadWordDetail: suspend (String) -> WordCard?,
     onLookupRelatedWord: suspend (String) -> WordCard?,
     onGetFilteredWordIds: suspend (bookId: String, filterKey: String, sortKey: String, query: String) -> List<String>,
@@ -106,7 +110,7 @@ fun BooksScreen(
     var sort by remember { mutableStateOf(WordSort.CREATED) }
 
     var expandedWordId by remember { mutableStateOf<String?>(null) }
-    var expandedDetail by remember { mutableStateOf<WordCard?>(null) }
+    var detailJumpCard by remember { mutableStateOf<WordCard?>(null) }
 
     val activeBookId = state.activeBook?.id
     val activeBookName = state.activeBook?.name.orEmpty()
@@ -117,15 +121,20 @@ fun BooksScreen(
         debouncedQuery = searchQuery
     }
 
-    // Load full rich WordCard ONLY for the single expanded row (O(1), ZERO list-wide JSON parsing!)
-    LaunchedEffect(expandedWordId, state.globalStats) {
+    // Reactive Room Flow for the single expanded row — edits & stars reflect immediately!
+    val expandedDetail by remember(expandedWordId) {
         val id = expandedWordId
-        expandedDetail = if (id != null) onLoadWordDetail(id) else null
-    }
+        if (id != null) onObserveWordById(id) else flowOf(null)
+    }.collectAsState(initial = null)
 
     var batchMode by remember(activeBookId) { mutableStateOf(false) }
     var selectedIds by remember(activeBookId, filter, debouncedQuery) {
         mutableStateOf<Set<String>>(emptySet())
+    }
+
+    BackHandler(enabled = batchMode) {
+        batchMode = false
+        selectedIds = emptySet()
     }
 
     var showCreateBookDialog by remember { mutableStateOf(false) }
@@ -170,13 +179,9 @@ fun BooksScreen(
         }
     }
 
-    // Room Paging 3 flow — effortlessly handles 30,000+ words with constant memory!
-    val pagingFlow = remember(activeBookId, filter, sort, debouncedQuery) {
-        if (activeBookId != null) {
-            pagingProvider(activeBookId, filter.name, sort.name, debouncedQuery)
-        } else {
-            emptyFlow()
-        }
+    // Single non-leaking Room Paging 3 flow owned by ViewModel — updates reactively on query changes!
+    LaunchedEffect(activeBookId, filter, sort, debouncedQuery) {
+        onQueryChanged(activeBookId.orEmpty(), filter.name, sort.name, debouncedQuery)
     }
     val pagingItems = pagingFlow.collectAsLazyPagingItems()
 
@@ -224,8 +229,17 @@ fun BooksScreen(
                 IconButton(onClick = onOpenImport, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Rounded.FileUpload, contentDescription = "导入词书", tint = palette.text, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onOpenAddWord, modifier = Modifier.size(38.dp)) {
-                    Icon(Icons.Rounded.Add, contentDescription = "手动添加单词", tint = palette.text, modifier = Modifier.size(22.dp))
+                IconButton(
+                    enabled = activeBookId != null,
+                    onClick = onOpenAddWord,
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Add,
+                        contentDescription = "手动添加单词",
+                        tint = if (activeBookId != null) palette.text else palette.muted.copy(alpha = 0.4f),
+                        modifier = Modifier.size(22.dp),
+                    )
                 }
                 IconButton(
                     onClick = {
@@ -351,7 +365,10 @@ fun BooksScreen(
                         color = palette.learn,
                         fontWeight = FontWeight.Bold,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         TextButton(onClick = {
                             if (activeBookId == null) return@TextButton
                             if (selectedIds.isNotEmpty()) {
@@ -485,10 +502,7 @@ fun BooksScreen(
                                         Text(formatCardStatusLabel(detailCard), style = MaterialTheme.typography.labelSmall, color = palette.review)
                                         Row {
                                             TextButton(
-                                                onClick = {
-                                                    onToggleStar(detailCard)
-                                                    expandedDetail = detailCard.copy(starred = !detailCard.starred)
-                                                },
+                                                onClick = { onToggleStar(detailCard) },
                                                 contentPadding = PaddingValues(horizontal = 8.dp),
                                             ) {
                                                 Text(if (detailCard.starred) "取消收藏" else "标难词")
@@ -519,7 +533,9 @@ fun BooksScreen(
                                         settings = state.settings,
                                         speechEngine = speechEngine,
                                         onLookupRelatedWord = onLookupRelatedWord,
+                                        onSelectRelatedWord = { detailJumpCard = it },
                                         compact = true,
+                                        audioOwner = AudioOwner.PREVIEW,
                                     )
                                 }
                             }
@@ -803,6 +819,26 @@ fun BooksScreen(
             },
             confirmButton = {},
             dismissButton = { TextButton(onClick = { showMoveDialog = false }) { Text("取消") } },
+        )
+    }
+
+    detailJumpCard?.let { relCard ->
+        AlertDialog(
+            onDismissRequest = { detailJumpCard = null },
+            confirmButton = { TextButton(onClick = { detailJumpCard = null }) { Text("关闭") } },
+            title = { Text(relCard.word, style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PhoneticPillsRow(
+                        card = relCard,
+                        speechEngine = speechEngine,
+                        speechLang = state.settings.speechLang,
+                        centered = false,
+                        audioOwner = AudioOwner.PREVIEW,
+                    )
+                    Text(relCard.meaning, style = MaterialTheme.typography.bodyMedium)
+                }
+            },
         )
     }
 }

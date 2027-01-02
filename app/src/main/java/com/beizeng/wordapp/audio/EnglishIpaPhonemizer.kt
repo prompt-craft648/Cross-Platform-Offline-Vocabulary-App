@@ -11,14 +11,18 @@ import java.io.InputStreamReader
 import java.util.zip.GZIPInputStream
 
 /**
- * Pure offline English text normalizer & Piper-IPA phonemizer:
- * 1. Normalizes typographic quotes/apostrophes BEFORE tokenization (`tomorrow’s` stays intact!)
- * 2. Normalizes years (2027), percentages (3.5%), decimals (3.05), comma numbers (1,200)
- * 3. Recognizes uppercase acronyms (`AI`, `CEO`, `PhD`, `US`, `IT`, `NASA`) BEFORE lowercasing
- * 4. Disambiguates heteronyms with a multi-token context window skipping degree adverbs
- *    (`Cognitive scientists strongly advocate...` -> verb `/ˈædvəkeɪt/`!)
- * 5. Uses phoneme-based `the` rule (`the hour` -> `ði`, `the university` -> `ðə`)
- * 6. Uses voiced/voiceless phonological `-s` / `-ed` inflection rules
+ * Pure offline English text normalizer & Piper-IPA phonemizer (P1-09, P1-10):
+ * 1. Normalizes typographic quotes/apostrophes, numeric ranges (`1–200` -> `1 to 200`),
+ *    dotted acronyms (`U.S.`, `Ph.D.`), decades (`1990s`), ordinals (`1st`/`20th`),
+ *    percentages (`3.5%`), comma-grouped decimals (`1,200.5`), billions/trillions (`2,000,000,000`),
+ *    and 7+ digit ungrouped integers safely without ever crashing.
+ * 2. Recognizes uppercase acronyms, plurals (`APIs`, `CEOs`, `GPUs`, `URLs`), and possessives (`AI's`, `US's`)
+ *    BEFORE lowercasing.
+ * 3. Selects crisp `-nt` variants for `n't` contractions and `/ˈwiɹ/` for `we're`.
+ * 4. Disambiguates heteronyms accurately for clauses, degree adverbs, imperatives (`Record the lecture`),
+ *    and distant subjects (`They discussed economic progress` -> noun IPA).
+ * 5. Uses phoneme-based `the` rule (`the hour` -> `ði`, `the university` -> `ðə`).
+ * 6. Uses voiced/voiceless phonological `-s` / `-ed` inflection rules.
  */
 class EnglishIpaPhonemizer(private val context: Context?) {
 
@@ -50,7 +54,7 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         "off" to "ɔːf", "over" to "oʊvɚ", "under" to "ʌndɚ", "through" to "θɹu",
     )
 
-    // Uppercase acronyms checked BEFORE lowercasing
+    // Uppercase acronyms checked BEFORE lowercasing (including plurals & possessives)
     private val acronymIpa = mapOf(
         "AI" to "ˌeɪ ˈaɪ",
         "CEO" to "ˌsiː ˌiː ˈoʊ",
@@ -81,6 +85,18 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         "UNESCO" to "juːˈnɛskoʊ",
     )
 
+    private val dottedAcronymRules = listOf(
+        Regex("(?<![A-Za-z])U\\.S\\.A\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "USA",
+        Regex("(?<![A-Za-z])U\\.S\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "US",
+        Regex("(?<![A-Za-z])U\\.K\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "UK",
+        Regex("(?<![A-Za-z])U\\.N\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "UN",
+        Regex("(?<![A-Za-z])E\\.U\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "EU",
+        Regex("(?<![A-Za-z])Ph\\.D\\.?(?='s\\b|s\\b|[^A-Za-z]|$)") to "PhD",
+        Regex("(?<![A-Za-z])M\\.B\\.A\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "MBA",
+        Regex("(?<![A-Za-z])A\\.I\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "AI",
+        Regex("(?<![A-Za-z])C\\.E\\.O\\.(?='s\\b|s\\b|[^A-Za-z]|$)") to "CEO",
+    )
+
     private val degreeAdverbs = setOf(
         "strongly", "actively", "publicly", "widely", "firmly", "openly", "really",
         "truly", "always", "often", "frequently", "usually", "rarely", "never",
@@ -88,12 +104,21 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         "continuously", "rapidly", "steadily", "significantly", "further", "directly"
     )
 
-    private val verbCues = setOf(
+    private val auxVerbCues = setOf(
         "to", "will", "would", "can", "could", "should", "must", "may", "might",
-        "do", "does", "did", "don't", "doesn't", "didn't", "not", "please",
+        "do", "does", "did", "don't", "doesn't", "didn't", "not", "please"
+    )
+
+    // Bare subject cues only trigger verb reading when immediately preceding (modulo degree adverbs)
+    private val subjectVerbCues = setOf(
         "they", "we", "you", "i", "scientists", "researchers", "economists",
         "students", "engineers", "experts", "doctors", "teachers", "leaders",
         "companies", "governments", "teams", "people", "critics", "scholars"
+    )
+
+    private val imperativeObjectCues = setOf(
+        "the", "a", "an", "your", "this", "that", "these", "those",
+        "my", "our", "their", "his", "her", "its", "it", "them"
     )
 
     private val nounCues = setOf(
@@ -101,6 +126,10 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         "her", "its", "our", "their", "good", "steady", "key", "special", "calm",
         "at", "for", "in", "on", "of", "new", "parking", "school", "work", "daily",
         "world", "track", "criminal", "medical", "strong", "clear", "sharp", "major"
+    )
+
+    private val nounFollowingCues = setOf(
+        "of", "for", "is", "was", "are", "were", "has", "in", "on", "at"
     )
 
     private val heteronyms = mapOf(
@@ -128,6 +157,19 @@ class EnglishIpaPhonemizer(private val context: Context?) {
     private val vowelPhonemeStarts = setOf(
         'a', 'e', 'i', 'o', 'u', 'ɑ', 'æ', 'ɐ', 'ɒ', 'ɔ', 'ə', 'ɚ', 'ɛ', 'ɜ', 'ɝ', 'ɪ', 'ʊ', 'ʌ'
     )
+
+    private val numericRangeRegex = Regex("(?<=\\d)\\s*[–—-]\\s*(?=\\d)")
+    private val percentRegex = Regex("(\\d+(?:,\\d{3})*(?:\\.\\d+)?)%")
+    private val decadeRegex = Regex("\\b((?:1[0-9]|20)[0-9]0|[2-9]0)'?s\\b")
+    private val ordinalRegex = Regex("\\b(\\d+(?:,\\d{3})*)(?:st|nd|rd|th)\\b", RegexOption.IGNORE_CASE)
+    private val decimalRegex = Regex("\\b(\\d{1,3}(?:,\\d{3})+|\\d+)\\.(\\d+)\\b")
+    private val commaIntRegex = Regex("\\b\\d{1,3}(?:,\\d{3})+\\b")
+    private val plainIntRegex = Regex("\\b\\d+\\b")
+    private val tokenRegex = Regex("[A-Za-z]+(?:[-'][A-Za-z]+)*|[.,!?;:]")
+
+    internal fun setLexiconForTest(entries: Map<String, List<String>>) {
+        lexicon = entries
+    }
 
     suspend fun ensureLoaded() {
         if (lexicon != null) return
@@ -182,8 +224,8 @@ class EnglishIpaPhonemizer(private val context: Context?) {
     }
 
     /**
-     * Normalize typographic punctuation, years, decimals, percentages, and grouped numbers
-     * into natural spoken English tokens before IPA lookup.
+     * Normalize typographic punctuation, dotted acronyms, ranges, decades, ordinals,
+     * percentages, decimals (including comma-grouped), years, and integers of any size.
      */
     internal fun normalizeEnglishText(raw: String): String {
         var s = raw
@@ -191,31 +233,56 @@ class EnglishIpaPhonemizer(private val context: Context?) {
             .replace('‘', '\'')
             .replace('“', '"')
             .replace('”', '"')
-            .replace('—', ',')
-            .replace('–', ',')
 
-        // Percentages: 3.5% -> 3.5 percent
-        s = s.replace(Regex("(\\d+(?:,\\d{3})*(?:\\.\\d+)?)%")) { m ->
+        // Replace en/em-dash or hyphen between digits (e.g. "1–200") with " to "
+        // BEFORE turning remaining sentence dashes into commas!
+        s = s.replace(numericRangeRegex, " to ")
+        s = s.replace('—', ',').replace('–', ',')
+
+        // Normalize dotted acronyms (U.S., Ph.D., U.S.A., etc.) BEFORE dot tokenization
+        for ((regex, replacement) in dottedAcronymRules) {
+            s = s.replace(regex, replacement)
+        }
+
+        // Percentages: 3.5% -> 3.5 percent, 1,200.5% -> 1,200.5 percent
+        s = s.replace(percentRegex) { m ->
             "${m.groupValues[1]} percent"
         }
 
-        // Comma-grouped integers: 1,200 -> one thousand two hundred
-        s = s.replace(Regex("\\b\\d{1,3}(?:,\\d{3})+\\b")) { m ->
-            intToEnglishWords(m.value.replace(",", "").toLongOrNull() ?: 0L)
+        // Decades: 1990s -> nineteen nineties, 2000s -> two thousands, 90s -> nineties
+        s = s.replace(decadeRegex) { m ->
+            val y = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+            decadeToEnglishWords(y)
         }
 
-        // Decimals: 3.05 -> three point zero five
-        s = s.replace(Regex("\\b(\\d+)\\.(\\d+)\\b")) { m ->
-            val whole = intToEnglishWords(m.groupValues[1].toLongOrNull() ?: 0L)
+        // Ordinals: 1st, 2nd, 3rd, 20th, 1,000th
+        s = s.replace(ordinalRegex) { m ->
+            val clean = m.groupValues[1].replace(",", "")
+            val n = clean.toLongOrNull() ?: return@replace m.value
+            ordinalToEnglishWords(n)
+        }
+
+        // Decimals (comma-grouped like 1,200.5 AND ungrouped like 3.05) BEFORE comma-grouped integers!
+        s = s.replace(decimalRegex) { m ->
+            val whole = numberStringToEnglishWords(m.groupValues[1])
             val frac = m.groupValues[2].map { digitWord(it) }.joinToString(" ")
             "$whole point $frac"
         }
 
-        // Standalone 4-digit years (1800..2099) & integers
-        s = s.replace(Regex("\\b\\d{1,6}\\b")) { m ->
-            val n = m.value.toLongOrNull() ?: return@replace m.value
-            if (n in 1800..2099) yearToEnglishWords(n.toInt())
-            else intToEnglishWords(n)
+        // Comma-grouped integers: 1,200 -> one thousand two hundred; 2,000,000,000 -> two billion
+        s = s.replace(commaIntRegex) { m ->
+            numberStringToEnglishWords(m.value)
+        }
+
+        // Standalone 4-digit years (1800..2099) & ungrouped integers of any length (including 7+ digits)
+        s = s.replace(plainIntRegex) { m ->
+            val rawDigits = m.value
+            val n = rawDigits.toLongOrNull()
+            when {
+                n == null -> digitsToEnglishWords(rawDigits)
+                rawDigits.length == 4 && n in 1800..2099 -> yearToEnglishWords(n.toInt())
+                else -> intToEnglishWords(n)
+            }
         }
 
         return s
@@ -224,7 +291,6 @@ class EnglishIpaPhonemizer(private val context: Context?) {
     fun sentenceToPiperIpaSync(sentence: String, speechLang: String = "en-US"): String {
         val dict = lexicon.orEmpty()
         val normalized = normalizeEnglishText(sentence)
-        val tokenRegex = Regex("[A-Za-z]+(?:[-'][A-Za-z]+)*|[.,!?;:]")
         val tokens = tokenRegex.findAll(normalized).map { it.value }.toList()
         if (tokens.isEmpty()) return ""
 
@@ -269,6 +335,31 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         return IpaToPiperMapper.normalizeToPiperIpa(out.toString(), speechLang)
     }
 
+    private fun lookupAcronymIpa(rawToken: String): String? {
+        acronymIpa[rawToken]?.let { return it }
+        if (rawToken.endsWith("'s") && rawToken.length > 3) {
+            val base = rawToken.dropLast(2)
+            acronymIpa[base]?.let { return appendPluralSuffix(it) }
+        }
+        if (rawToken.endsWith("s") && rawToken.length >= 3) {
+            val base = rawToken.dropLast(1)
+            acronymIpa[base]?.let { return appendPluralSuffix(it) }
+        }
+        return null
+    }
+
+    private fun selectPreferredVariant(word: String, variants: List<String>?): String? {
+        if (variants.isNullOrEmpty()) return null
+        if (word == "we're") {
+            variants.firstOrNull { it.trim().trim('/') == "ˈwiɹ" }?.let { return it }
+            variants.firstOrNull { it.contains("wiɹ") || it.contains("wiːɹ") }?.let { return it }
+        }
+        if (word.endsWith("n't")) {
+            variants.firstOrNull { it.trim().trim('/').endsWith("nt") }?.let { return it }
+        }
+        return variants.firstOrNull()
+    }
+
     private fun lookupWordIpa(
         rawToken: String,
         dict: Map<String, List<String>>,
@@ -276,8 +367,8 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         index: Int,
         isMultiWord: Boolean,
     ): String {
-        // 1. Check uppercase acronyms BEFORE lowercasing (US vs us, IT vs it, AI, CEO, PhD)
-        acronymIpa[rawToken]?.let { return it }
+        // 1. Check uppercase acronyms, plurals (`APIs`, `CEOs`), & possessives (`AI's`, `US's`) BEFORE lowercasing
+        lookupAcronymIpa(rawToken)?.let { return it }
 
         val w = rawToken.lowercase()
 
@@ -286,13 +377,13 @@ class EnglishIpaPhonemizer(private val context: Context?) {
             sentenceWeakForms[w]?.let { return it }
         }
 
-        // 3. Context-aware heteronym disambiguation (scans back 2-3 tokens skipping degree adverbs!)
+        // 3. Context-aware heteronym disambiguation
         heteronyms[w]?.let { (nounIpa, verbIpa) ->
             return resolveHeteronym(tokens, index, nounIpa, verbIpa)
         }
 
-        // 4. Direct lexicon hit (also matches whole hyphenated compounds like "long-term")
-        dict[w]?.firstOrNull()?.let { return it }
+        // 4. Direct lexicon hit (preferring crisp -nt contractions and /ˈwiɹ/ for we're)
+        selectPreferredVariant(w, dict[w])?.let { return it }
 
         // 5. Hyphenated compound split if whole compound wasn't listed
         if ('-' in w) {
@@ -311,7 +402,9 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         nounIpa: String,
         verbIpa: String,
     ): String {
-        // Walk backwards up to 3 words, skipping degree adverbs (e.g. "scientists strongly advocate")
+        // Walk backwards up to 3 non-adverb words, skipping degree adverbs (e.g. "scientists strongly advocate").
+        // Restrict bare subject cues & auxiliary cues to the immediately preceding non-adverb token (checked == 0)
+        // so distant subjects like "They discussed economic progress" keep noun IPA!
         var checked = 0
         var p = index - 1
         while (p >= 0 && checked < 3) {
@@ -322,52 +415,69 @@ class EnglishIpaPhonemizer(private val context: Context?) {
                 p--
                 continue
             }
-            if (low in verbCues) return verbIpa
+            if (checked == 0 && (low in auxVerbCues || low in subjectVerbCues)) {
+                return verbIpa
+            }
             if (low in nounCues) return nounIpa
             checked++
             p--
         }
-        // Check following token: e.g. "advocate spaced", "permit students", "record the" vs "record of"
+
         val next = tokens.getOrNull(index + 1)?.lowercase()
-        if (next != null && next in setOf("of", "for", "is", "was", "are", "were", "has", "in", "on", "at")) {
-            return nounIpa
+        if (next != null) {
+            // Clause-initial imperatives followed by object/determiner cues (e.g. "Record the lecture", "Present your findings")
+            if (checked == 0 && next in imperativeObjectCues) {
+                return verbIpa
+            }
+            if (next in nounFollowingCues) {
+                return nounIpa
+            }
         }
         return nounIpa
     }
 
     private fun lookupSingleWord(w: String, dict: Map<String, List<String>>): String {
-        dict[w]?.firstOrNull()?.let { return it }
+        selectPreferredVariant(w, dict[w])?.let { return it }
 
         // Possessive 's (e.g. tomorrow's)
         if (w.endsWith("'s") && w.length > 3) {
             val base = w.dropLast(2)
-            dict[base]?.firstOrNull()?.let { return appendPluralSuffix(it) }
+            selectPreferredVariant(base, dict[base])?.let { return appendPluralSuffix(it) }
         }
 
         // Phonological -s / -es / -ies inflections
         if (w.endsWith("ies") && w.length > 4) {
-            dict[w.dropLast(3) + "y"]?.firstOrNull()?.let { return appendPluralSuffix(it) }
+            val base = w.dropLast(3) + "y"
+            selectPreferredVariant(base, dict[base])?.let { return appendPluralSuffix(it) }
         }
         if (w.endsWith("es") && w.length > 3) {
-            dict[w.dropLast(2)]?.firstOrNull()?.let { return appendPluralSuffix(it) }
-            dict[w.dropLast(1)]?.firstOrNull()?.let { return appendPluralSuffix(it) }
+            val base2 = w.dropLast(2)
+            selectPreferredVariant(base2, dict[base2])?.let { return appendPluralSuffix(it) }
+            val base1 = w.dropLast(1)
+            selectPreferredVariant(base1, dict[base1])?.let { return appendPluralSuffix(it) }
         }
         if (w.endsWith("s") && w.length > 2) {
-            dict[w.dropLast(1)]?.firstOrNull()?.let { return appendPluralSuffix(it) }
+            val base = w.dropLast(1)
+            selectPreferredVariant(base, dict[base])?.let { return appendPluralSuffix(it) }
         }
 
         // Phonological -ed inflections (worked -> t, played -> d, wanted -> ɪd)
         if (w.endsWith("ed") && w.length > 3) {
-            dict[w.dropLast(2)]?.firstOrNull()?.let { return appendPastSuffix(it) }
-            dict[w.dropLast(1)]?.firstOrNull()?.let { return appendPastSuffix(it) }
+            val base2 = w.dropLast(2)
+            selectPreferredVariant(base2, dict[base2])?.let { return appendPastSuffix(it) }
+            val base1 = w.dropLast(1)
+            selectPreferredVariant(base1, dict[base1])?.let { return appendPastSuffix(it) }
         }
 
         if (w.endsWith("ing") && w.length > 4) {
-            dict[w.dropLast(3)]?.firstOrNull()?.let { return "${it.trimEnd('/')}ɪŋ" }
-            dict[w.dropLast(3) + "e"]?.firstOrNull()?.let { return "${it.trimEnd('/')}ɪŋ" }
+            val base3 = w.dropLast(3)
+            selectPreferredVariant(base3, dict[base3])?.let { return "${it.trimEnd('/')}ɪŋ" }
+            val baseE = base3 + "e"
+            selectPreferredVariant(baseE, dict[baseE])?.let { return "${it.trimEnd('/')}ɪŋ" }
         }
         if (w.endsWith("ly") && w.length > 3) {
-            dict[w.dropLast(2)]?.firstOrNull()?.let { return "${it.trimEnd('/')}li" }
+            val base = w.dropLast(2)
+            selectPreferredVariant(base, dict[base])?.let { return "${it.trimEnd('/')}li" }
         }
 
         return fallbackRuleG2p(w)
@@ -466,6 +576,15 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         else -> ""
     }
 
+    private fun digitsToEnglishWords(digits: String): String =
+        digits.mapNotNull { ch -> digitWord(ch).takeIf { it.isNotEmpty() } }.joinToString(" ")
+
+    private fun numberStringToEnglishWords(rawDigits: String): String {
+        val clean = rawDigits.replace(",", "")
+        val n = clean.toLongOrNull() ?: return digitsToEnglishWords(clean)
+        return intToEnglishWords(n)
+    }
+
     private fun yearToEnglishWords(year: Int): String {
         if (year in 2000..2009) {
             return if (year == 2000) "two thousand" else "two thousand ${intToEnglishWords((year - 2000).toLong())}"
@@ -479,8 +598,74 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         }
     }
 
+    private fun decadeToEnglishWords(year: Int): String {
+        val decadeSuffixes = mapOf(
+            0 to "hundreds",
+            10 to "tens",
+            20 to "twenties",
+            30 to "thirties",
+            40 to "forties",
+            50 to "fifties",
+            60 to "sixties",
+            70 to "seventies",
+            80 to "eighties",
+            90 to "nineties",
+        )
+        if (year == 2000) return "two thousands"
+        if (year in 20..90 && year % 10 == 0) {
+            return decadeSuffixes[year] ?: intToEnglishWords(year.toLong())
+        }
+        if (year in 1000..2090 && year % 10 == 0) {
+            val hi = year / 100
+            val lo = year % 100
+            val loWord = decadeSuffixes[lo] ?: return "${yearToEnglishWords(year)}s"
+            return "${intToEnglishWords(hi.toLong())} $loWord"
+        }
+        return "${intToEnglishWords(year.toLong())}s"
+    }
+
+    private fun ordinalToEnglishWords(num: Long): String {
+        val words = intToEnglishWords(num).split(' ').toMutableList()
+        if (words.isEmpty()) return ""
+        val last = words.last()
+        val ordinalLast = when (last) {
+            "one" -> "first"
+            "two" -> "second"
+            "three" -> "third"
+            "four" -> "fourth"
+            "five" -> "fifth"
+            "six" -> "sixth"
+            "seven" -> "seventh"
+            "eight" -> "eighth"
+            "nine" -> "ninth"
+            "ten" -> "tenth"
+            "eleven" -> "eleventh"
+            "twelve" -> "twelfth"
+            "twenty" -> "twentieth"
+            "thirty" -> "thirtieth"
+            "forty" -> "fortieth"
+            "fifty" -> "fiftieth"
+            "sixty" -> "sixtieth"
+            "seventy" -> "seventieth"
+            "eighty" -> "eightieth"
+            "ninety" -> "ninetieth"
+            else -> "${last}th"
+        }
+        words[words.lastIndex] = ordinalLast
+        return words.joinToString(" ")
+    }
+
     private fun intToEnglishWords(num: Long): String {
         if (num == 0L) return "zero"
+        if (num < 0L) {
+            if (num == Long.MIN_VALUE) return "minus ${digitsToEnglishWords("9223372036854775808")}"
+            return "minus ${intToEnglishWords(-num)}"
+        }
+        // Safely handle values up to 999 trillion; fall back to digit-by-digit beyond that
+        if (num >= 1_000_000_000_000_000L) {
+            return digitsToEnglishWords(num.toString())
+        }
+
         val ones = arrayOf(
             "", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
             "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"
@@ -488,9 +673,10 @@ class EnglishIpaPhonemizer(private val context: Context?) {
         val tens = arrayOf("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
 
         fun under1000(n: Int): String {
+            val safe = n.coerceIn(0, 999)
             val parts = mutableListOf<String>()
-            val h = n / 100
-            val rem = n % 100
+            val h = safe / 100
+            val rem = safe % 100
             if (h > 0) parts += "${ones[h]} hundred"
             if (rem >= 20) {
                 val t = tens[rem / 10]
@@ -502,17 +688,21 @@ class EnglishIpaPhonemizer(private val context: Context?) {
             return parts.joinToString(" ")
         }
 
+        val scales = arrayOf(
+            1_000_000_000_000L to "trillion",
+            1_000_000_000L to "billion",
+            1_000_000L to "million",
+            1_000L to "thousand",
+        )
         val parts = mutableListOf<String>()
         var v = num
-        if (v >= 1_000_000) {
-            parts += "${under1000((v / 1_000_000).toInt())} million"
-            v %= 1_000_000
+        for ((unit, label) in scales) {
+            if (v >= unit) {
+                parts += "${under1000((v / unit).toInt())} $label"
+                v %= unit
+            }
         }
-        if (v >= 1_000) {
-            parts += "${under1000((v / 1_000).toInt())} thousand"
-            v %= 1_000
-        }
-        if (v > 0) {
+        if (v > 0L) {
             parts += under1000(v.toInt())
         }
         return parts.joinToString(" ")

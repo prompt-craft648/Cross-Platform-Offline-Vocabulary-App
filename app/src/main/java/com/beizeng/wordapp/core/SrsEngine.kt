@@ -95,14 +95,18 @@ data class AchievementBadge(
 
 object SrsEngine {
 
+    const val MAX_INTERVAL_DAYS = 3650
+
     /**
-     * Calculate next interval using multiplier (default x1.5, rounded up).
+     * Calculate next interval using multiplier (default x1.5, rounded up), capped at 3650 days (10 years)
+     * so long-lived cards never overflow or exceed BackupValidator's upper bound (P1-05).
      * For 1.5 starting from 1: 1 -> 2 -> 3 -> 5 -> 8 -> 12 -> 18 -> 27 -> 41 -> 62.
      */
     fun calcNextInterval(currentInterval: Int, multiplier: Double = 1.5): Int {
         val base = max(1, currentInterval)
-        val safeMult = if (multiplier > 1.0) multiplier else 1.5
-        return ceil(base * safeMult).toInt()
+        val safeMult = if (multiplier.isFinite() && multiplier > 1.0) multiplier else 1.5
+        val next = ceil(base * safeMult)
+        return if (!next.isFinite() || next >= MAX_INTERVAL_DAYS) MAX_INTERVAL_DAYS else min(MAX_INTERVAL_DAYS, next.toInt())
     }
 
     fun getIntervalSequencePreview(multiplier: Double = 1.5, steps: Int = 7): List<Int> {

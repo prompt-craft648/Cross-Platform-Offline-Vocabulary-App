@@ -1,5 +1,6 @@
 package com.beizeng.wordapp.ui.components
 
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -10,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -24,7 +26,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -33,12 +34,43 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.beizeng.wordapp.audio.AudioOwner
 import com.beizeng.wordapp.audio.SpeechEngine
 import com.beizeng.wordapp.audio.WalkmanController
 import com.beizeng.wordapp.core.SrsEngine
 import com.beizeng.wordapp.core.WordbookParser
 import com.beizeng.wordapp.model.*
 import com.beizeng.wordapp.ui.theme.WordAppTheme
+import java.io.ByteArrayOutputStream
+
+private const val MAX_IMPORT_BACKUP_BYTES = 25 * 1024 * 1024 // 25 MB safety cap
+
+private fun readUriBoundedBytes(context: Context, uri: Uri, maxBytes: Int = MAX_IMPORT_BACKUP_BYTES): Result<ByteArray> =
+    runCatching {
+        val reportedSize = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+            } ?: -1L
+        }.getOrDefault(-1L)
+        if (reportedSize > maxBytes) {
+            error("备份文件超过 ${maxBytes / (1024 * 1024)}MB 限制")
+        }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    error("备份文件超过 ${maxBytes / (1024 * 1024)}MB 限制")
+                }
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        } ?: error("无法读取备份文件")
+    }
 
 @Composable
 fun WordEditDialog(
@@ -48,33 +80,39 @@ fun WordEditDialog(
     onSave: (ParsedWordEntry, String) -> Unit,
 ) {
     val palette = WordAppTheme.palette
-    val initialPhoneticFormatted = remember(initialCard?.id, speechLang) {
+    val cardKey = initialCard?.id
+    val initialPhoneticFormatted = remember(cardKey, speechLang) {
         initialCard?.formattedPhonetics(speechLang, "; ").orEmpty()
     }
-    var word by remember { mutableStateOf(initialCard?.word.orEmpty()) }
-    var phoneticText by remember { mutableStateOf(initialPhoneticFormatted) }
-    var meaning by remember { mutableStateOf(initialCard?.meaning.orEmpty()) }
-    var englishMeaning by remember { mutableStateOf(initialCard?.englishMeaning.orEmpty()) }
-    val firstEx = initialCard?.effectiveExamples()?.firstOrNull()
-    var exampleEn by remember { mutableStateOf(firstEx?.en.orEmpty()) }
-    var exampleZh by remember { mutableStateOf(firstEx?.zh.orEmpty()) }
-    var wordFormsText by remember {
+    var word by remember(cardKey) { mutableStateOf(initialCard?.word.orEmpty()) }
+    var phoneticText by remember(cardKey, speechLang) { mutableStateOf(initialPhoneticFormatted) }
+    var meaning by remember(cardKey) { mutableStateOf(initialCard?.meaning.orEmpty()) }
+    var englishMeaning by remember(cardKey) { mutableStateOf(initialCard?.englishMeaning.orEmpty()) }
+    val firstEx = remember(cardKey) { initialCard?.effectiveExamples()?.firstOrNull() }
+    var exampleEn by remember(cardKey) { mutableStateOf(firstEx?.en.orEmpty()) }
+    var exampleZh by remember(cardKey) { mutableStateOf(firstEx?.zh.orEmpty()) }
+    var wordFormsText by remember(cardKey) {
         mutableStateOf(initialCard?.wordForms?.joinToString("; ") { "${it.label}:${it.form}" }.orEmpty())
     }
-    var collocationsText by remember {
+    var collocationsText by remember(cardKey) {
         mutableStateOf(initialCard?.collocations?.joinToString("; ") { if (it.meaning.isNotBlank()) "${it.phrase}=${it.meaning}" else it.phrase }.orEmpty())
     }
-    var note by remember { mutableStateOf(initialCard?.note.orEmpty()) }
+    var note by remember(cardKey) { mutableStateOf(initialCard?.note.orEmpty()) }
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = palette.surface,
             border = BorderStroke(1.dp, palette.border),
             modifier = Modifier
+                .systemBarsPadding()
+                .imePadding()
                 .fillMaxWidth(0.94f)
                 .fillMaxHeight(0.86f),
         ) {
@@ -207,7 +245,7 @@ fun WordEditDialog(
                                         }
                                     }
                                 }
-                                else -> initialCard?.pronunciations ?: emptyList()
+                                else -> emptyList()
                             }
                             val examples = buildList {
                                 if (exampleEn.isNotBlank()) add(ExampleSentence(exampleEn.trim(), exampleZh.trim()))
@@ -253,6 +291,7 @@ fun QuickSearchDialog(
     var expandedId by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<WordCard>>(emptyList()) }
     var searching by remember { mutableStateOf(true) }
+    var detailJumpCard by remember { mutableStateOf<WordCard?>(null) }
     val bookNameMap = remember(books) { books.associate { it.id to it.name } }
 
     LaunchedEffect(query) {
@@ -264,13 +303,18 @@ fun QuickSearchDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = palette.surface,
             border = BorderStroke(1.dp, palette.border),
             modifier = Modifier
+                .systemBarsPadding()
+                .imePadding()
                 .fillMaxWidth(0.94f)
                 .fillMaxHeight(0.84f),
         ) {
@@ -302,11 +346,29 @@ fun QuickSearchDialog(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "共匹配 ${results.size} 条（全部离线本地检索）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.muted,
-                )
+                if (searching) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = palette.learn,
+                        )
+                        Text(
+                            text = "正在离线检索...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "共匹配 ${results.size} 条（全部离线本地检索）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
 
                 LazyColumn(
@@ -348,8 +410,9 @@ fun QuickSearchDialog(
                                         IconButton(
                                             onClick = {
                                                 speechEngine.speakPronunciation(
-                                                    card.word,
-                                                    card.effectivePronunciations().firstOrNull()
+                                                    word = card.word,
+                                                    pron = card.effectivePronunciations().firstOrNull(),
+                                                    owner = AudioOwner.PREVIEW,
                                                 )
                                             },
                                             modifier = Modifier.size(34.dp),
@@ -386,13 +449,16 @@ fun QuickSearchDialog(
                                         speechEngine = speechEngine,
                                         speechLang = settings.speechLang,
                                         centered = false,
+                                        audioOwner = AudioOwner.PREVIEW,
                                     )
                                     WordDetailsSection(
                                         card = card,
                                         settings = settings,
                                         speechEngine = speechEngine,
                                         onLookupRelatedWord = onLookupRelatedWord,
+                                        onSelectRelatedWord = { detailJumpCard = it },
                                         compact = true,
+                                        audioOwner = AudioOwner.PREVIEW,
                                     )
                                 }
                             }
@@ -401,6 +467,26 @@ fun QuickSearchDialog(
                 }
             }
         }
+    }
+
+    detailJumpCard?.let { relCard ->
+        AlertDialog(
+            onDismissRequest = { detailJumpCard = null },
+            confirmButton = { TextButton(onClick = { detailJumpCard = null }) { Text("关闭") } },
+            title = { Text(relCard.word, style = MaterialTheme.typography.headlineSmall) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PhoneticPillsRow(
+                        card = relCard,
+                        speechEngine = speechEngine,
+                        speechLang = settings.speechLang,
+                        centered = false,
+                        audioOwner = AudioOwner.PREVIEW,
+                    )
+                    Text(relCard.meaning, style = MaterialTheme.typography.bodyMedium)
+                }
+            },
+        )
     }
 }
 
@@ -421,6 +507,8 @@ fun WalkmanSheet(
 
     var sourceKey by remember { mutableStateOf("unmastered") }
     var loadingSource by remember { mutableStateOf(false) }
+    var selectedSleepPreset by remember { mutableIntStateOf(0) }
+    var userAdjustedRate by remember { mutableStateOf(false) }
 
     val activeBookName = books.firstOrNull { it.id == settings.activeBookId }?.name ?: "当前词书"
 
@@ -428,15 +516,19 @@ fun WalkmanSheet(
         sourceKey = key
         loadingSource = true
         scope.launch {
-            val title = when (key) {
-                "due" -> "今日到期复习"
-                "hard" -> "全部难词精听"
-                "book_all" -> "$activeBookName · 全部"
-                else -> "$activeBookName · 未掌握"
+            try {
+                val title = when (key) {
+                    "due" -> "今日到期复习"
+                    "hard" -> "全部难词精听"
+                    "book_all" -> "$activeBookName · 全部"
+                    else -> "$activeBookName · 未掌握"
+                }
+                val list = onLoadPlaylist(key)
+                val targetRate = if (userAdjustedRate || state.playlist.isNotEmpty()) state.rate else settings.speechRate
+                WalkmanController.setPlaylist(title, list, targetRate)
+            } finally {
+                loadingSource = false
             }
-            val list = onLoadPlaylist(key)
-            WalkmanController.setPlaylist(title, list, settings.speechRate)
-            loadingSource = false
         }
     }
 
@@ -514,7 +606,20 @@ fun WalkmanSheet(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (card == null) {
+                    if (loadingSource) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = palette.review,
+                            )
+                            Text("正在加载播单...", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
+                        }
+                    } else if (card == null) {
                         Text("当前分类暂无可播放单词", style = MaterialTheme.typography.bodyMedium, color = palette.muted)
                     } else {
                         Text(
@@ -535,6 +640,7 @@ fun WalkmanSheet(
                             speechLang = settings.speechLang,
                             activePronIndex = state.activePronIndex,
                             showSlowButton = false,
+                            audioOwner = AudioOwner.PREVIEW,
                         )
                         Text(
                             text = card.meaning,
@@ -593,12 +699,15 @@ fun WalkmanSheet(
                 FilledIconButton(
                     onClick = { WalkmanController.startOrToggle(context) },
                     modifier = Modifier.size(58.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.review),
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = palette.review,
+                        contentColor = palette.onReview,
+                    ),
                 ) {
                     Icon(
                         imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = if (state.isPlaying) "暂停" else "播放",
-                        tint = Color.White,
+                        tint = palette.onReview,
                         modifier = Modifier.size(30.dp),
                     )
                 }
@@ -672,11 +781,18 @@ fun WalkmanSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("语速", style = MaterialTheme.typography.labelLarge, color = palette.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Spacer(Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             listOf(0.75f to "0.75x", 0.9f to "0.9x", 1.0f to "1.0x", 1.15f to "1.15x").forEach { (r, lbl) ->
                                 FilterChip(
                                     selected = kotlin.math.abs(state.rate - r) < 0.04f,
-                                    onClick = { WalkmanController.updateOptions(rate = r) },
+                                    onClick = {
+                                        userAdjustedRate = true
+                                        WalkmanController.updateOptions(rate = r)
+                                    },
                                     label = { Text(lbl) },
                                 )
                             }
@@ -689,7 +805,11 @@ fun WalkmanSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("词间停顿", style = MaterialTheme.typography.labelLarge, color = palette.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Spacer(Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             listOf(0.8f to "0.8s", 1.5f to "1.5s", 2.5f to "2.5s").forEach { (sec, lbl) ->
                                 FilterChip(
                                     selected = kotlin.math.abs(state.pauseSec - sec) < 0.1f,
@@ -708,12 +828,28 @@ fun WalkmanSheet(
                         val remText = if (state.sleepRemainingSec > 0) {
                             "定时关闭 (${state.sleepRemainingSec / 60}m${state.sleepRemainingSec % 60}s)"
                         } else "定时休眠"
+                        val activeSleepChip = if (state.sleepRemainingSec <= 0) {
+                            0
+                        } else {
+                            selectedSleepPreset.takeIf { it > 0 } ?: when {
+                                state.sleepRemainingSec <= 15 * 60 -> 15
+                                state.sleepRemainingSec <= 30 * 60 -> 30
+                                else -> 45
+                            }
+                        }
                         Text(remText, style = MaterialTheme.typography.labelLarge, color = palette.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Spacer(Modifier.width(8.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             listOf(0 to "关", 15 to "15m", 30 to "30m", 45 to "45m").forEach { (m, lbl) ->
                                 FilterChip(
-                                    selected = (m == 0 && state.sleepRemainingSec == 0),
-                                    onClick = { WalkmanController.updateOptions(sleepMinutes = m) },
+                                    selected = activeSleepChip == m,
+                                    onClick = {
+                                        selectedSleepPreset = m
+                                        WalkmanController.updateOptions(sleepMinutes = m)
+                                    },
                                     label = { Text(lbl) },
                                 )
                             }
@@ -741,6 +877,7 @@ fun ImportDialog(
 
     var pastedText by remember { mutableStateOf("") }
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var pickSeq by remember { mutableIntStateOf(0) }
     var backupRawText by remember { mutableStateOf<String?>(null) }
     var fileName by remember { mutableStateOf<String?>(null) }
     var isParsing by remember { mutableStateOf(false) }
@@ -758,7 +895,6 @@ fun ImportDialog(
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            isParsing = true
             scope.launch {
                 val resolvedName = withContext(Dispatchers.IO) {
                     var display: String? = null
@@ -775,12 +911,13 @@ fun ImportDialog(
                 if (!resolvedName.isNullOrBlank()) {
                     newBookName = resolvedName.substringBeforeLast('.')
                 }
+                pickSeq++
             }
         }
     }
 
     // Stream large SAF files directly from InputStream without holding giant raw Strings in RAM (P1-11)!
-    LaunchedEffect(selectedUri, pastedText, fileName) {
+    LaunchedEffect(selectedUri, pastedText, fileName, pickSeq) {
         val uri = selectedUri
         if (uri == null && pastedText.isBlank()) {
             looksLikeFullBackup = false
@@ -796,82 +933,133 @@ fun ImportDialog(
         backupInspection = null
         backupError = null
 
-        if (uri != null) {
-            val headProbe = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val buf = ByteArray(8192)
-                        val n = stream.read(buf).coerceAtLeast(0)
-                        WordbookParser.decodeSmart(buf.copyOf(n))
-                    }.orEmpty()
-                }.getOrDefault("")
-            }
-            val headTrim = headProbe.removePrefix("\uFEFF").trimStart()
-            val backupCandidate = headTrim.startsWith("{") && (
-                headTrim.contains("\"books\"") ||
-                    headTrim.contains("\"dailyLogs\"") ||
-                    headTrim.contains("\"version\"") ||
-                    headTrim == "{}"
-                )
-            if (backupCandidate) {
-                looksLikeFullBackup = true
-                parsed = null
-                val fullBackup = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { WordbookParser.decodeSmart(it.readBytes()) }
-                    }.getOrNull()
-                }
-                if (fullBackup == null) {
-                    backupError = "无法读取备份文件"
-                } else {
-                    backupRawText = fullBackup
-                    val inspectRes = onInspectBackup(fullBackup)
-                    inspectRes.onSuccess { backupInspection = it }
-                        .onFailure { backupError = it.message ?: "备份校验失败" }
-                }
-            } else {
-                looksLikeFullBackup = false
-                parsed = withContext(Dispatchers.IO) {
+        try {
+            if (uri != null) {
+                val headProbe = withContext(Dispatchers.IO) {
                     runCatching {
                         context.contentResolver.openInputStream(uri)?.use { stream ->
-                            WordbookParser.parseStream(stream, fileName)
+                            val buf = ByteArray(16 * 1024)
+                            val n = stream.read(buf).coerceAtLeast(0)
+                            WordbookParser.decodeSmart(buf.copyOf(n), isTruncated = n == buf.size)
+                        }.orEmpty()
+                    }.getOrDefault("")
+                }
+                val headTrim = headProbe.removePrefix("\uFEFF").trimStart()
+                val mightBeBackupObject = headTrim.startsWith("{") && (
+                    headTrim == "{}" ||
+                        headTrim.contains("\"books\"") ||
+                        headTrim.contains("\"dailyLogs\"")
+                    )
+                if (mightBeBackupObject) {
+                    val readRes = withContext(Dispatchers.IO) {
+                        readUriBoundedBytes(context, uri, MAX_IMPORT_BACKUP_BYTES)
+                            .map { WordbookParser.decodeSmart(it) }
+                    }
+                    val fullText = readRes.getOrNull()
+                    if (fullText == null) {
+                        looksLikeFullBackup = true
+                        parsed = null
+                        backupError = readRes.exceptionOrNull()?.message ?: "无法读取备份文件"
+                    } else {
+                        val trimmed = fullText.removePrefix("\uFEFF").trim()
+                        val hasBackupKeys = trimmed == "{}" || (
+                            trimmed.contains("\"books\"") && trimmed.contains("\"dailyLogs\"")
+                            )
+                        if (hasBackupKeys) {
+                            val inspectRes = onInspectBackup(trimmed)
+                            if (inspectRes.isSuccess) {
+                                looksLikeFullBackup = true
+                                parsed = null
+                                backupRawText = trimmed
+                                backupInspection = inspectRes.getOrNull()
+                            } else {
+                                val fallback = if (trimmed != "{}" && (trimmed.contains("\"words\"") || trimmed.contains("\"entries\""))) {
+                                    withContext(Dispatchers.Default) {
+                                        WordbookParser.parseContent(trimmed, fileName)
+                                    }
+                                } else null
+                                if (fallback != null && fallback.error == null && fallback.entries.isNotEmpty()) {
+                                    looksLikeFullBackup = false
+                                    parsed = fallback
+                                } else {
+                                    looksLikeFullBackup = true
+                                    parsed = null
+                                    backupRawText = trimmed
+                                    backupError = inspectRes.exceptionOrNull()?.message ?: "备份校验失败"
+                                }
+                            }
+                        } else {
+                            looksLikeFullBackup = false
+                            parsed = withContext(Dispatchers.Default) {
+                                WordbookParser.parseContent(trimmed, fileName)
+                            }
                         }
-                    }.getOrNull() ?: com.beizeng.wordapp.core.ParseResult(emptyList(), 0, "delimited")
+                    }
+                } else {
+                    looksLikeFullBackup = false
+                    parsed = withContext(Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver.openInputStream(uri)?.use { stream ->
+                                WordbookParser.parseStream(stream, fileName)
+                            }
+                        }.getOrNull() ?: com.beizeng.wordapp.core.ParseResult(emptyList(), 0, "delimited")
+                    }
                 }
-            }
-        } else {
-            val head = pastedText.take(2048).trimStart()
-            val backupCandidate = head.startsWith("{") && (
-                pastedText.contains("\"books\"") ||
-                    pastedText.contains("\"dailyLogs\"") ||
-                    pastedText.trim() == "{}"
-                )
-            if (backupCandidate) {
-                looksLikeFullBackup = true
-                parsed = null
-                backupRawText = pastedText
-                val inspectRes = onInspectBackup(pastedText)
-                inspectRes.onSuccess { backupInspection = it }
-                    .onFailure { backupError = it.message ?: "备份校验失败" }
             } else {
-                looksLikeFullBackup = false
-                parsed = withContext(Dispatchers.Default) {
-                    WordbookParser.parseContent(pastedText, fileName)
+                val trimmed = pastedText.removePrefix("\uFEFF").trim()
+                val backupCandidate = trimmed.startsWith("{") && (
+                    (trimmed.contains("\"books\"") && trimmed.contains("\"dailyLogs\"")) ||
+                        trimmed == "{}"
+                    )
+                if (backupCandidate) {
+                    val inspectRes = onInspectBackup(trimmed)
+                    if (inspectRes.isSuccess) {
+                        looksLikeFullBackup = true
+                        parsed = null
+                        backupRawText = trimmed
+                        backupInspection = inspectRes.getOrNull()
+                    } else {
+                        val fallback = if (trimmed != "{}" && (trimmed.contains("\"words\"") || trimmed.contains("\"entries\""))) {
+                            withContext(Dispatchers.Default) {
+                                WordbookParser.parseContent(trimmed, fileName)
+                            }
+                        } else null
+                        if (fallback != null && fallback.entries.isNotEmpty()) {
+                            looksLikeFullBackup = false
+                            parsed = fallback
+                        } else {
+                            looksLikeFullBackup = true
+                            parsed = null
+                            backupRawText = trimmed
+                            backupError = inspectRes.exceptionOrNull()?.message ?: "备份校验失败"
+                        }
+                    }
+                } else {
+                    looksLikeFullBackup = false
+                    parsed = withContext(Dispatchers.Default) {
+                        WordbookParser.parseContent(pastedText, fileName)
+                    }
                 }
             }
+        } finally {
+            isParsing = false
         }
-        isParsing = false
     }
 
     Dialog(
         onDismissRequest = { if (!isImporting) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = palette.surface,
             border = BorderStroke(1.dp, palette.border),
             modifier = Modifier
+                .systemBarsPadding()
+                .imePadding()
                 .fillMaxWidth(0.94f)
                 .fillMaxHeight(0.86f),
         ) {
@@ -920,7 +1108,10 @@ fun ImportDialog(
                                     color = palette.learn,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { selectedUri = null; fileName = null }) {
+                                TextButton(
+                                    enabled = !isImporting,
+                                    onClick = { selectedUri = null; fileName = null },
+                                ) {
                                     Text("清除")
                                 }
                             }
@@ -1031,26 +1222,41 @@ fun ImportDialog(
 
                         val p = parsed
                         if (p != null) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = palette.surfaceSubtle,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = "解析预览：成功识别 ${p.entries.size} 词" +
-                                            if (p.skippedCount > 0) "（忽略无效行 ${p.skippedCount}）" else "",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (p.entries.isNotEmpty()) palette.ok else palette.warn,
-                                    )
-                                    p.entries.take(5).forEach { e ->
+                            val parseErr = p.error
+                            if (!parseErr.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.dangerSoft,
+                                    border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.35f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text("词表解析失败", style = MaterialTheme.typography.labelLarge, color = palette.danger)
+                                        Text(parseErr, style = MaterialTheme.typography.bodySmall, color = palette.text)
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = palette.surfaceSubtle,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
-                                            text = "• ${e.word}  ${e.phonetic}  —  ${e.meaning}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.text,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                            text = "解析预览：成功识别 ${p.entries.size} 词" +
+                                                if (p.skippedCount > 0) "（忽略无效行 ${p.skippedCount}）" else "",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (p.entries.isNotEmpty()) palette.ok else palette.warn,
                                         )
+                                        p.entries.take(5).forEach { e ->
+                                            Text(
+                                                text = "• ${e.word}  ${e.phonetic}  —  ${e.meaning}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.text,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1078,7 +1284,7 @@ fun ImportDialog(
                         ) { Text(if (isImporting) "正在恢复..." else "确认覆盖恢复备份") }
                     } else {
                         Button(
-                            enabled = !isParsing && !isImporting && (parsed?.entries?.isNotEmpty() == true),
+                            enabled = !isParsing && !isImporting && parsed?.error.isNullOrBlank() && (parsed?.entries?.isNotEmpty() == true),
                             onClick = {
                                 val list = parsed?.entries ?: return@Button
                                 isImporting = true

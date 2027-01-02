@@ -1,5 +1,6 @@
 package com.beizeng.wordapp.audio
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,13 +11,17 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.media.session.MediaButtonReceiver
 import com.beizeng.wordapp.MainActivity
 import com.beizeng.wordapp.WordAppApplication
 import com.beizeng.wordapp.model.WordCard
@@ -54,22 +59,29 @@ object WalkmanController {
     private val _state = MutableStateFlow(WalkmanState())
     val state: StateFlow<WalkmanState> = _state.asStateFlow()
 
+    @Volatile
     private var originalList: List<WordCard> = emptyList()
+
+    @Volatile
+    private var userCustomizedRate: Boolean = false
 
     fun setPlaylist(title: String, words: List<WordCard>, defaultRate: Float) {
         originalList = words
-        val cur = _state.value
-        val list = if (cur.shuffle) words.shuffled() else words
-        _state.update {
-            it.copy(
+        _state.update { cur ->
+            val list = if (cur.shuffle) words.shuffled() else words
+            cur.copy(
                 title = title,
                 playlist = list,
                 currentIndex = 0,
                 activePronIndex = null,
                 activeExampleIndex = 0,
-                rate = defaultRate,
-                playlistRevision = it.playlistRevision + 1,
-                stageLabel = if (list.isEmpty()) "该分类暂无可播单词" else "就绪 · 点击播放开始离线磨耳朵",
+                rate = if (userCustomizedRate) cur.rate else defaultRate,
+                playlistRevision = cur.playlistRevision + 1,
+                stageLabel = when {
+                    list.isEmpty() -> "该分类暂无可播单词"
+                    cur.isPlaying -> "正在切换播放列表..."
+                    else -> "就绪 · 点击播放开始离线磨耳朵"
+                },
             )
         }
     }
@@ -84,16 +96,19 @@ object WalkmanController {
         loop: Boolean? = null,
         sleepMinutes: Int? = null,
     ) {
+        if (rate != null) userCustomizedRate = true
         _state.update { cur ->
             val shuffleChanged = shuffle != null && shuffle != cur.shuffle
             val nextShuffle = shuffle ?: cur.shuffle
             val nextList = if (shuffleChanged) {
                 if (nextShuffle) originalList.shuffled() else originalList
             } else cur.playlist
+            val nextSleepRemainingSec = sleepMinutes?.let { (it * 60).coerceAtLeast(0) } ?: cur.sleepRemainingSec
             val nextDeadline = when {
                 sleepMinutes == null -> cur.sleepDeadlineElapsedMs
                 sleepMinutes <= 0 -> 0L
-                else -> SystemClock.elapsedRealtime() + sleepMinutes * 60_000L
+                cur.isPlaying -> SystemClock.elapsedRealtime() + sleepMinutes * 60_000L
+                else -> 0L // Preserve remaining seconds until playback actually starts
             }
             cur.copy(
                 playlist = nextList,
@@ -106,7 +121,7 @@ object WalkmanController {
                 rate = rate ?: cur.rate,
                 shuffle = nextShuffle,
                 loop = loop ?: cur.loop,
-                sleepRemainingSec = sleepMinutes?.let { (it * 60).coerceAtLeast(0) } ?: cur.sleepRemainingSec,
+                sleepRemainingSec = nextSleepRemainingSec,
                 sleepDeadlineElapsedMs = nextDeadline,
             )
         }
@@ -123,14 +138,18 @@ object WalkmanController {
             // Already running: pause safely without cold-starting FGS
             sendToRunningService(context, WalkmanRadioService.ACTION_PAUSE)
         } else {
-            val intent = Intent(context, WalkmanRadioService::class.java).setAction(WalkmanRadioService.ACTION_PLAY)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                val intent = Intent(context, WalkmanRadioService::class.java)
+                    .setAction(WalkmanRadioService.ACTION_PLAY)
+                    .putExtra(WalkmanRadioService.EXTRA_FROM_FGS, true)
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
     }
 
     /**
-     * P0-08 Fix: When NOT playing, skipping next/prev ONLY updates local cursor in memory
-     * (NEVER cold-starts a ForegroundService that wouldn't promote to foreground!).
+     * When NOT playing, skipping next/prev ONLY updates local cursor in memory
+     * (never cold-starts a ForegroundService that wouldn't promote to foreground).
      */
     fun next(context: Context) {
         if (!_state.value.isPlaying) {
@@ -173,11 +192,14 @@ object WalkmanController {
 }
 
 /**
- * Hardened Android ForegroundService + MediaSessionCompat Walkman Radio (P0-08, P1-07, P1-08):
- * - Always calls startForeground() IMMEDIATELY on ACTION_PLAY before any work
- * - Syncs paused state immediately when preempted by Study/Review, audio focus loss, or Bluetooth disconnect
- * - Advances index ONLY on PlaybackResult.Completed
- * - Uses monotonic SystemClock.elapsedRealtime() deadline for drift-free sleep timer
+ * Hardened Android ForegroundService + MediaSessionCompat Walkman Radio (P0-04, P0-05, P1-11, P1-12):
+ * - Observes `WalkmanController.state.playlistRevision` so switching playlists/shuffle while playing
+ *   seamlessly restarts playback (or pauses cleanly if empty) — zero zombie silent state
+ * - Uses `PendingIntent.getForegroundService()` for notification actions and safely catches API 31+
+ *   `ForegroundServiceStartNotAllowedException`
+ * - Supports hardware/Bluetooth headset media buttons via `MediaButtonReceiver.handleIntent(...)`
+ * - Holds a bounded `PARTIAL_WAKE_LOCK` while actively playing so Doze never freezes inter-word pauses
+ * - Dispatches all MediaSession & Notification updates on `Dispatchers.Main` guarded by `isServiceDestroyed`
  */
 class WalkmanRadioService : Service() {
 
@@ -190,25 +212,42 @@ class WalkmanRadioService : Service() {
         const val ACTION_NEXT = "com.beizeng.wordapp.WALKMAN_NEXT"
         const val ACTION_PREV = "com.beizeng.wordapp.WALKMAN_PREV"
         const val ACTION_STOP = "com.beizeng.wordapp.WALKMAN_STOP"
+        const val EXTRA_FROM_FGS = "com.beizeng.wordapp.EXTRA_FROM_FGS"
+        private const val WAKE_LOCK_TIMEOUT_MS = 20L * 60L * 1000L // 20 min bounded lock, refreshed per word
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val loopGen = AtomicLong(0L)
+    private val wakeLockLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
     private var playJob: Job? = null
     private var sleepJob: Job? = null
+    private var playlistObserverJob: Job? = null
     private var mediaSession: MediaSessionCompat? = null
     private var isInForeground = false
+    private var hasPostedNotification = false
+    private var lastObservedPlaylistRev: Long = -1L
+
+    @Volatile
+    private var isServiceDestroyed = false
 
     private val speechEngine: SpeechEngine
         get() = (application as WordAppApplication).speechEngine
 
     override fun onCreate() {
         super.onCreate()
+        isServiceDestroyed = false
         createNotificationChannel()
-        speechEngine.setRadioPreemptListener {
+        speechEngine.setRadioPreemptListenerWithReason { reason ->
             scope.launch(Dispatchers.Main) {
+                if (isServiceDestroyed) return@launch
                 if (WalkmanController.state.value.isPlaying) {
-                    pausePlayback("已暂停（被前台学习或系统音频打断）")
+                    val label = when (reason) {
+                        RadioPreemptReason.BECOMING_NOISY -> "耳机已断开，已自动暂停"
+                        RadioPreemptReason.FOCUS_LOST -> "其他应用占用音频，已自动暂停"
+                        RadioPreemptReason.FOREGROUND -> "已暂停（被前台学习打断）"
+                    }
+                    pausePlayback(label)
                 }
             }
         }
@@ -222,22 +261,89 @@ class WalkmanRadioService : Service() {
             })
             isActive = true
         }
+        observePlaylistChanges()
+    }
+
+    /**
+     * P0-04: Automatically restart playback loop (or pause if empty) whenever playlist or shuffle
+     * changes while Radio is playing, eliminating zombie `isPlaying = true` silence.
+     */
+    private fun observePlaylistChanges() {
+        lastObservedPlaylistRev = WalkmanController.state.value.playlistRevision
+        playlistObserverJob?.cancel()
+        playlistObserverJob = scope.launch(Dispatchers.Main) {
+            WalkmanController.state.collect { st ->
+                if (isServiceDestroyed) return@collect
+                val rev = st.playlistRevision
+                if (rev != lastObservedPlaylistRev) {
+                    lastObservedPlaylistRev = rev
+                    if (st.isPlaying) {
+                        if (st.playlist.isEmpty()) {
+                            pausePlayback("该分类暂无可播单词")
+                        } else {
+                            restartLoop()
+                        }
+                    } else if (hasPostedNotification) {
+                        updateMediaSessionState()
+                        updateNotification()
+                    }
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        // Immediately satisfy Android FGS contract on PLAY/TOGGLE when started via startForegroundService
-        if (action == ACTION_PLAY || (action == ACTION_TOGGLE && !WalkmanController.state.value.isPlaying)) {
-            startForegroundCompat(buildNotification())
+        val fromFgs = intent?.getBooleanExtra(EXTRA_FROM_FGS, false) == true
+        val needsForegroundImmediately = fromFgs ||
+            action == ACTION_PLAY ||
+            action == ACTION_TOGGLE ||
+            action == Intent.ACTION_MEDIA_BUTTON
+
+        if (needsForegroundImmediately) {
+            val promoted = startForegroundCompat(buildNotification())
+            if (!promoted && (action == ACTION_PLAY || (action == ACTION_TOGGLE && !WalkmanController.state.value.isPlaying))) {
+                WalkmanController.mutate {
+                    it.copy(isPlaying = false, activePronIndex = null, stageLabel = "系统限制后台启动，请打开应用后播放")
+                }
+                if (!isInForeground) stopSelf()
+                return START_NOT_STICKY
+            }
         }
+
+        if (action == Intent.ACTION_MEDIA_BUTTON) {
+            MediaButtonReceiver.handleIntent(mediaSession, intent)
+            if (!WalkmanController.state.value.isPlaying) {
+                if (WalkmanController.state.value.playlist.isEmpty()) {
+                    stopAllAndExit()
+                } else if (isInForeground) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    isInForeground = false
+                }
+            }
+            return START_NOT_STICKY
+        }
+
         when (action) {
             ACTION_PLAY -> startPlayback()
             ACTION_PAUSE -> pausePlayback("已暂停")
             ACTION_TOGGLE -> {
                 if (WalkmanController.state.value.isPlaying) pausePlayback("已暂停") else startPlayback()
             }
-            ACTION_NEXT -> skipBy(1)
-            ACTION_PREV -> skipBy(-1)
+            ACTION_NEXT -> {
+                skipBy(1)
+                if (!WalkmanController.state.value.isPlaying && isInForeground) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    isInForeground = false
+                }
+            }
+            ACTION_PREV -> {
+                skipBy(-1)
+                if (!WalkmanController.state.value.isPlaying && isInForeground) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    isInForeground = false
+                }
+            }
             ACTION_STOP -> stopAllAndExit()
             else -> if (!isInForeground) stopSelf()
         }
@@ -245,14 +351,35 @@ class WalkmanRadioService : Service() {
     }
 
     private fun startPlayback() {
+        if (isServiceDestroyed) return
         val st = WalkmanController.state.value
         if (st.playlist.isEmpty()) {
             stopAllAndExit()
             return
         }
-        WalkmanController.mutate { it.copy(isPlaying = true) }
+        if (!speechEngine.player.acquireRadioFocus()) {
+            pausePlayback("未能获取音频焦点，已暂停")
+            return
+        }
+        WalkmanController.mutate { cur ->
+            // Restore remaining sleep countdown across pause/resume
+            val resumedDeadline = if (cur.sleepRemainingSec > 0 && cur.sleepDeadlineElapsedMs == 0L) {
+                SystemClock.elapsedRealtime() + cur.sleepRemainingSec * 1000L
+            } else {
+                cur.sleepDeadlineElapsedMs
+            }
+            cur.copy(isPlaying = true, sleepDeadlineElapsedMs = resumedDeadline)
+        }
+        if (!startForegroundCompat(buildNotification())) {
+            speechEngine.player.abandonRadioFocus()
+            WalkmanController.mutate {
+                it.copy(isPlaying = false, activePronIndex = null, stageLabel = "系统限制后台启动，请打开应用后播放")
+            }
+            stopSelf()
+            return
+        }
+        acquireWakeLock()
         speechEngine.warmUpBluetooth()
-        startForegroundCompat(buildNotification())
         startSleepMonitorIfNeeded()
         restartLoop()
     }
@@ -262,8 +389,24 @@ class WalkmanRadioService : Service() {
         playJob?.cancel()
         sleepJob?.cancel()
         speechEngine.stopAll(AudioOwner.RADIO)
-        WalkmanController.mutate {
-            it.copy(isPlaying = false, activePronIndex = null, stageLabel = reason)
+        speechEngine.player.abandonRadioFocus()
+        releaseWakeLock()
+        WalkmanController.mutate { cur ->
+            // Preserve remaining sleep seconds cleanly when paused
+            val savedRemSec = if (cur.sleepDeadlineElapsedMs > 0L) {
+                (((cur.sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()) + 999L) / 1000L)
+                    .toInt()
+                    .coerceAtLeast(0)
+            } else {
+                cur.sleepRemainingSec
+            }
+            cur.copy(
+                isPlaying = false,
+                activePronIndex = null,
+                stageLabel = reason,
+                sleepRemainingSec = savedRemSec,
+                sleepDeadlineElapsedMs = 0L,
+            )
         }
         updateMediaSessionState()
         if (isInForeground) {
@@ -287,6 +430,7 @@ class WalkmanRadioService : Service() {
         if (WalkmanController.state.value.isPlaying) {
             restartLoop()
         } else {
+            updateMediaSessionState()
             updateNotification()
         }
     }
@@ -296,14 +440,36 @@ class WalkmanRadioService : Service() {
         playJob?.cancel()
         sleepJob?.cancel()
         speechEngine.stopAll(AudioOwner.RADIO)
+        speechEngine.player.abandonRadioFocus()
         speechEngine.player.stopKeepAlive()
-        WalkmanController.mutate {
-            it.copy(isPlaying = false, activePronIndex = null, stageLabel = "已停止播放")
+        releaseWakeLock()
+        WalkmanController.mutate { cur ->
+            val savedRemSec = if (cur.sleepDeadlineElapsedMs > 0L) {
+                (((cur.sleepDeadlineElapsedMs - SystemClock.elapsedRealtime()) + 999L) / 1000L)
+                    .toInt()
+                    .coerceAtLeast(0)
+            } else {
+                cur.sleepRemainingSec
+            }
+            cur.copy(
+                isPlaying = false,
+                activePronIndex = null,
+                stageLabel = "已停止播放",
+                sleepRemainingSec = savedRemSec,
+                sleepDeadlineElapsedMs = 0L,
+            )
         }
+        updateMediaSessionState()
         if (isInForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             isInForeground = false
+        } else {
+            runCatching {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(NOTIFICATION_ID)
+            }
         }
+        hasPostedNotification = false
         stopSelf()
     }
 
@@ -312,12 +478,17 @@ class WalkmanRadioService : Service() {
         sleepJob = scope.launch {
             while (isActive && WalkmanController.state.value.isPlaying) {
                 delay(1000L)
-                val deadline = WalkmanController.state.value.sleepDeadlineElapsedMs
+                val cur = WalkmanController.state.value
+                val deadline = cur.sleepDeadlineElapsedMs
                 if (deadline > 0L) {
                     val remSec = ((deadline - SystemClock.elapsedRealtime()) / 1000L).toInt()
                     if (remSec <= 0) {
                         WalkmanController.mutate { it.copy(sleepRemainingSec = 0, sleepDeadlineElapsedMs = 0L) }
-                        withContext(Dispatchers.Main) { pausePlayback("定时休眠已到，已自动暂停") }
+                        withContext(Dispatchers.Main) {
+                            if (!isServiceDestroyed && WalkmanController.state.value.isPlaying) {
+                                pausePlayback("定时休眠已到，已自动暂停")
+                            }
+                        }
                         break
                     } else {
                         WalkmanController.mutate { it.copy(sleepRemainingSec = remSec) }
@@ -336,13 +507,19 @@ class WalkmanRadioService : Service() {
         playJob = scope.launch {
             fun stillValid(): Boolean {
                 val cur = WalkmanController.state.value
-                return isActive && loopGen.get() == myGen && cur.isPlaying && cur.playlistRevision == capturedRev
+                return isActive &&
+                    !isServiceDestroyed &&
+                    loopGen.get() == myGen &&
+                    cur.isPlaying &&
+                    cur.playlistRevision == capturedRev
             }
 
             while (stillValid()) {
                 val snap = WalkmanController.state.value
                 val card = snap.currentCard ?: break
 
+                // Refresh bounded PARTIAL_WAKE_LOCK per word so long sessions never expire mid-listening
+                acquireWakeLock()
                 updateMediaSessionState()
                 updateNotification()
 
@@ -436,7 +613,9 @@ class WalkmanRadioService : Service() {
                 } else if (latest.loop) {
                     WalkmanController.mutate { it.copy(currentIndex = 0, activeExampleIndex = 0) }
                 } else {
-                    withContext(Dispatchers.Main) { pausePlayback("列表已全部播放完毕") }
+                    withContext(Dispatchers.Main) {
+                        if (!isServiceDestroyed) pausePlayback("列表已全部播放完毕")
+                    }
                     break
                 }
             }
@@ -444,7 +623,7 @@ class WalkmanRadioService : Service() {
     }
 
     private suspend fun handlePlaybackStop(result: PlaybackResult, expectedGen: Long) {
-        if (loopGen.get() != expectedGen) return
+        if (loopGen.get() != expectedGen || isServiceDestroyed) return
         val reason = when (result) {
             PlaybackResult.FocusDenied -> "未能获取音频焦点，已暂停"
             PlaybackResult.RouteLost -> "耳机已断开，已自动暂停"
@@ -454,36 +633,81 @@ class WalkmanRadioService : Service() {
             PlaybackResult.Completed -> return
         }
         withContext(Dispatchers.Main) {
-            if (loopGen.get() == expectedGen && WalkmanController.state.value.isPlaying) {
+            if (!isServiceDestroyed && loopGen.get() == expectedGen && WalkmanController.state.value.isPlaying) {
                 pausePlayback(reason)
             }
         }
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun acquireWakeLock() {
+        synchronized(wakeLockLock) {
+            runCatching {
+                val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BeizengWordApp:WalkmanRadio")
+                    .apply { setReferenceCounted(false) }
+                    .also { wakeLock = it }
+                wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
         }
-        isInForeground = true
+    }
+
+    private fun releaseWakeLock() {
+        synchronized(wakeLockLock) {
+            runCatching {
+                wakeLock?.let { wl ->
+                    if (wl.isHeld) wl.release()
+                }
+            }
+        }
+    }
+
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isInForeground = true
+            hasPostedNotification = true
+            true
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                Log.w("WalkmanRadio", "ForegroundServiceStartNotAllowedException: ${e.message}")
+            } else {
+                Log.e("WalkmanRadio", "startForeground failed: ${e.message}", e)
+            }
+            isInForeground = false
+            false
+        }
     }
 
     private fun updateMediaSessionState() {
+        if (isServiceDestroyed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { updateMediaSessionStateOnMain() }
+        } else {
+            updateMediaSessionStateOnMain()
+        }
+    }
+
+    private fun updateMediaSessionStateOnMain() {
+        if (isServiceDestroyed) return
+        val session = mediaSession ?: return
         val st = WalkmanController.state.value
         val card = st.currentCard
-        mediaSession?.setMetadata(
+        session.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, card?.word ?: "倍增词典电台")
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, card?.meaning ?: st.title)
                 .build()
         )
         val stateCode = if (st.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        mediaSession?.setPlaybackState(
+        session.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(
                     PlaybackStateCompat.ACTION_PLAY or
@@ -499,8 +723,21 @@ class WalkmanRadioService : Service() {
     }
 
     private fun updateNotification() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification())
+        if (isServiceDestroyed) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            scope.launch(Dispatchers.Main) { updateNotificationOnMain() }
+        } else {
+            updateNotificationOnMain()
+        }
+    }
+
+    private fun updateNotificationOnMain() {
+        if (isServiceDestroyed) return
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification())
+            hasPostedNotification = true
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -512,11 +749,16 @@ class WalkmanRadioService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        // P0-05: minSdk is 26 (Android 8.0+), so ALWAYS use getForegroundService for notification
+        // actions so tapping Play/Toggle/Next/Prev/Stop from lock screen on Android 12-15 never
+        // crashes with BackgroundServiceStartNotAllowedException.
         fun actionPi(action: String, code: Int): PendingIntent =
-            PendingIntent.getService(
+            PendingIntent.getForegroundService(
                 this,
                 code,
-                Intent(this, WalkmanRadioService::class.java).setAction(action),
+                Intent(this, WalkmanRadioService::class.java)
+                    .setAction(action)
+                    .putExtra(EXTRA_FROM_FGS, true),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
 
@@ -560,10 +802,20 @@ class WalkmanRadioService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        speechEngine.setRadioPreemptListener(null)
+        isServiceDestroyed = true
+        speechEngine.setRadioPreemptListenerWithReason(null)
+        speechEngine.stopAll(AudioOwner.RADIO)
+        speechEngine.player.abandonRadioFocus()
+        releaseWakeLock()
+        playlistObserverJob?.cancel()
         playJob?.cancel()
         sleepJob?.cancel()
+        if (WalkmanController.state.value.isPlaying) {
+            WalkmanController.mutate { it.copy(isPlaying = false, activePronIndex = null) }
+        }
+        mediaSession?.isActive = false
         mediaSession?.release()
+        mediaSession = null
         scope.cancel()
         super.onDestroy()
     }

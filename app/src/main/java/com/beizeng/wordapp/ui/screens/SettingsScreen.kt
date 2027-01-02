@@ -1,5 +1,6 @@
 package com.beizeng.wordapp.ui.screens
 
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -26,10 +27,13 @@ import com.beizeng.wordapp.ui.theme.WordAppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
+
+private const val MAX_BACKUP_FILE_BYTES = 25 * 1024 * 1024 // 25 MB safety cap
 
 @Composable
 fun SettingsScreen(
@@ -79,13 +83,36 @@ fun SettingsScreen(
     val restoreBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             scope.launch {
-                val decoded = withContext(Dispatchers.IO) {
+                val readResult = withContext(Dispatchers.IO) {
                     runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    }.getOrNull()?.let { WordbookParser.decodeSmart(it) }
+                        val reportedSize = runCatching {
+                            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+                            } ?: -1L
+                        }.getOrDefault(-1L)
+                        if (reportedSize > MAX_BACKUP_FILE_BYTES) {
+                            error("备份文件超过 25MB 限制")
+                        }
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > MAX_BACKUP_FILE_BYTES) {
+                                    error("备份文件超过 25MB 限制")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray()
+                        } ?: error("无法读取备份文件")
+                        WordbookParser.decodeSmart(bytes)
+                    }
                 }
-                if (decoded == null) {
-                    onShowToast("无法读取备份文件")
+                val decoded = readResult.getOrElse { err ->
+                    onShowToast(err.message ?: "无法读取备份文件")
                     return@launch
                 }
                 val inspected = onInspectBackupJson(decoded)
@@ -227,14 +254,20 @@ fun SettingsScreen(
 
                 GroupDivider()
 
+                var draftRate by remember(s.speechRate) { mutableFloatStateOf(s.speechRate) }
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("朗读语速", style = MaterialTheme.typography.bodyMedium, color = palette.text)
-                        Text("${(s.speechRate * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = palette.learn)
+                        Text("${(draftRate * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = palette.learn)
                     }
                     Slider(
-                        value = s.speechRate,
-                        onValueChange = { v -> onUpdateSettings { it.copy(speechRate = (v * 20).roundToInt() / 20f) } },
+                        value = draftRate,
+                        onValueChange = { v -> draftRate = (v * 20).roundToInt() / 20f },
+                        onValueChangeFinished = {
+                            if (draftRate != s.speechRate) {
+                                onUpdateSettings { it.copy(speechRate = draftRate) }
+                            }
+                        },
                         valueRange = 0.7f..1.3f,
                     )
                 }

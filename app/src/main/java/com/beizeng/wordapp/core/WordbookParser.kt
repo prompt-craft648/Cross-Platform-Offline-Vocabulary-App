@@ -7,13 +7,17 @@ import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 
 data class ParseResult(
     val entries: List<ParsedWordEntry>,
     val skippedCount: Int,
     val detectedFormat: String, // "json" | "delimited"
     val detectedDelimiter: String? = null,
+    val error: String? = null,
 )
 
 object WordbookParser {
@@ -24,14 +28,38 @@ object WordbookParser {
      * Decode UTF-8 bytes first, automatically falling back to GB18030/GBK
      * for Chinese Windows CSV/TXT files.
      */
-    fun decodeSmart(bytes: ByteArray): String {
-        val utf8 = bytes.toString(Charsets.UTF_8)
-        if (!utf8.contains('\uFFFD')) return utf8
-        return try {
-            bytes.toString(Charset.forName("GB18030"))
-        } catch (_: Exception) {
-            utf8
+    fun decodeSmart(bytes: ByteArray, isTruncated: Boolean = false): String {
+        val charset = detectCharset(bytes, isTruncated = isTruncated)
+        if (charset == Charsets.UTF_8 && isTruncated) {
+            val trimmedLen = trimTrailingIncompleteUtf8Length(bytes)
+            return String(bytes, 0, trimmedLen, Charsets.UTF_8)
         }
+        return String(bytes, charset)
+    }
+
+    /**
+     * If a UTF-8 buffer was truncated mid-character at an arbitrary byte boundary (e.g. 32KB),
+     * return the safe prefix length excluding the 1..3 trailing incomplete bytes.
+     */
+    private fun trimTrailingIncompleteUtf8Length(bytes: ByteArray): Int {
+        if (bytes.isEmpty()) return 0
+        var idx = bytes.size - 1
+        var contCount = 0
+        while (idx >= 0 && contCount < 3 && (bytes[idx].toInt() and 0xC0) == 0x80) {
+            idx--
+            contCount++
+        }
+        if (idx < 0) return bytes.size
+        val lead = bytes[idx].toInt() and 0xFF
+        val expectedLen = when {
+            (lead and 0x80) == 0x00 -> 1
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> return bytes.size
+        }
+        val actualLen = bytes.size - idx
+        return if (actualLen < expectedLen) idx else bytes.size
     }
 
     private fun splitMulti(raw: String): List<String> =
@@ -102,36 +130,75 @@ object WordbookParser {
     /**
      * Detect UTF-8 vs GB18030 on a small sample prefix (max 32 KB) so 10MB+ files can be
      * streamed directly through BufferedReader without loading the entire file into RAM (P1-11).
+     * When [isTruncated] is true, an incomplete trailing multi-byte UTF-8 sequence at the 32KB
+     * boundary is treated as UNDERFLOW rather than malformed input (P0-02).
      */
-    fun detectCharset(sampleBytes: ByteArray): Charset {
-        val utf8 = sampleBytes.toString(Charsets.UTF_8)
-        if (!utf8.contains('\uFFFD')) return Charsets.UTF_8
+    fun detectCharset(sampleBytes: ByteArray, isTruncated: Boolean = false): Charset {
+        if (sampleBytes.isEmpty()) return Charsets.UTF_8
+        // UTF-8 BOM (EF BB BF) is an unambiguous UTF-8 signal
+        if (sampleBytes.size >= 3 &&
+            (sampleBytes[0].toInt() and 0xFF) == 0xEF &&
+            (sampleBytes[1].toInt() and 0xFF) == 0xBB &&
+            (sampleBytes[2].toInt() and 0xFF) == 0xBF
+        ) {
+            return Charsets.UTF_8
+        }
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val inBuf = ByteBuffer.wrap(sampleBytes)
+        val outBuf = CharBuffer.allocate(sampleBytes.size.coerceAtLeast(16))
+        val res = decoder.decode(inBuf, outBuf, !isTruncated)
+        if (res.isUnderflow) {
+            if (!isTruncated) {
+                if (!decoder.flush(outBuf).isError) return Charsets.UTF_8
+            } else if (inBuf.remaining() <= 3) {
+                return Charsets.UTF_8
+            }
+        }
         return runCatching { Charset.forName("GB18030") }.getOrDefault(Charsets.UTF_8)
     }
 
     /**
      * Stream-parse CSV/TSV/TXT/JSON directly from an InputStream:
      * - Handles RFC-4180 multi-line quoted CSV cells ("line1\nline2")
-     * - Uses streaming Json.decodeToSequence for top-level JSON arrays (`[...]`) to keep heap flat on 10MB+ files!
+     * - Uses streaming Json.decodeToSequence for UTF-8 top-level JSON arrays (`[...]`) to keep heap flat on 10MB+ files!
+     * - Properly decodes non-UTF-8 (GB18030) JSON via InputStreamReader and surfaces syntax errors instead of silent partial lists (P0-03).
      */
     @OptIn(ExperimentalSerializationApi::class)
     fun parseStream(inputStream: InputStream, fileName: String? = null): ParseResult {
+        val probeSize = 32 * 1024
         val buffered = BufferedInputStream(inputStream, 64 * 1024)
-        buffered.mark(32 * 1024)
-        val probe = ByteArray(32 * 1024)
-        val readLen = buffered.read(probe).coerceAtLeast(0)
+        buffered.mark(probeSize + 1)
+        val probe = ByteArray(probeSize)
+        var readLen = 0
+        while (readLen < probeSize) {
+            val n = buffered.read(probe, readLen, probeSize - readLen)
+            if (n <= 0) break
+            readLen += n
+        }
+        val isTruncated = if (readLen == probeSize) {
+            buffered.read() != -1
+        } else {
+            false
+        }
         buffered.reset()
         if (readLen == 0) return ParseResult(emptyList(), 0, "delimited")
 
         val sampleSlice = probe.copyOf(readLen)
-        val charset = detectCharset(sampleSlice)
-        val headText = String(sampleSlice, charset).removePrefix("\uFEFF").trimStart()
+        val charset = detectCharset(sampleSlice, isTruncated = isTruncated)
+        val headText = if (charset == Charsets.UTF_8 && isTruncated) {
+            val safeLen = trimTrailingIncompleteUtf8Length(sampleSlice)
+            String(sampleSlice, 0, safeLen, Charsets.UTF_8)
+        } else {
+            String(sampleSlice, charset)
+        }.removePrefix("\uFEFF").trimStart()
 
         val looksJson = fileName?.lowercase()?.endsWith(".json") == true ||
             headText.startsWith("[") || headText.startsWith("{")
         if (looksJson) {
-            if (headText.startsWith("[")) {
-                // Streaming JSON array decode — never builds a giant single String or full JsonArray tree!
+            if (headText.startsWith("[") && charset == Charsets.UTF_8) {
+                // Streaming UTF-8 JSON array decode — never builds a giant single String or full JsonArray tree!
                 val entries = mutableListOf<ParsedWordEntry>()
                 var skipped = 0
                 return try {
@@ -146,11 +213,16 @@ object WordbookParser {
                         if (parsed != null) entries += parsed else skipped++
                     }
                     ParseResult(entries, skipped, "json")
-                } catch (_: Exception) {
-                    ParseResult(entries, skipped, "json")
+                } catch (e: Exception) {
+                    ParseResult(
+                        entries = emptyList(),
+                        skippedCount = skipped,
+                        detectedFormat = "json",
+                        error = "JSON 解析中断（文件可能损坏或截断）：${e.message ?: "语法错误"}",
+                    )
                 }
             }
-            val fullText = BufferedReader(InputStreamReader(buffered, charset)).use { it.readText() }
+            val fullText = BufferedReader(InputStreamReader(buffered, charset), 64 * 1024).use { it.readText() }
             return parseJson(fullText.removePrefix("\uFEFF").trim())
         }
 
@@ -170,7 +242,7 @@ object WordbookParser {
                 }
             }
             if (previewLines.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
-            val delimiter = detectDelimiter(previewLines)
+            val delimiter = detectDelimiter(previewLines, fileName)
             val rows = if (delimiter == "comma") {
                 parseMultiLineCsvRecords(allLines)
             } else {
@@ -184,6 +256,8 @@ object WordbookParser {
 
     /**
      * RFC-4180 state machine supporting embedded newlines inside quoted CSV fields.
+     * Enters quoted mode ONLY at the start of an empty/whitespace-only field so an unquoted
+     * quote character inside a field (e.g. `12"`) never swallows the rest of the file (P1-07).
      */
     internal fun parseMultiLineCsvRecords(lines: List<String>): List<List<String>> {
         val records = mutableListOf<List<String>>()
@@ -202,11 +276,18 @@ object WordbookParser {
             while (i < rawLine.length) {
                 val ch = rawLine[i]
                 if (ch == '"') {
-                    if (inQuotes && i + 1 < rawLine.length && rawLine[i + 1] == '"') {
-                        cell.append('"')
-                        i++
+                    if (inQuotes) {
+                        if (i + 1 < rawLine.length && rawLine[i + 1] == '"') {
+                            cell.append('"')
+                            i++
+                        } else {
+                            inQuotes = false
+                        }
+                    } else if (cell.isBlank()) {
+                        cell.clear()
+                        inQuotes = true
                     } else {
-                        inQuotes = !inQuotes
+                        cell.append('"')
                     }
                 } else if (ch == ',' && !inQuotes) {
                     currentRow += cell.toString().trim()
@@ -248,7 +329,7 @@ object WordbookParser {
             .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
         if (sampleLines.isEmpty()) return ParseResult(emptyList(), 0, "delimited")
 
-        val delimiter = detectDelimiter(sampleLines)
+        val delimiter = detectDelimiter(sampleLines, fileName)
         val rows = if (delimiter == "comma") {
             parseMultiLineCsvRecords(rawLines)
         } else {
@@ -262,42 +343,57 @@ object WordbookParser {
         val firstRow = rows.first()
         val hasHeader = firstRow.any { cell ->
             val c = cell.lowercase().trim()
-            c in setOf("word", "单词", "词汇", "meaning", "释义", "中文", "translation", "phonetic", "音标")
+            c in setOf("word", "单词", "词汇", "meaning", "中文释义", "释义", "中文", "translation", "phonetic", "音标", "englishmeaning")
         }
 
         val startIdx = if (hasHeader) 1 else 0
         val headerCols = if (hasHeader) firstRow.map { it.lowercase().trim() } else emptyList()
 
-        fun findCol(vararg names: String): Int? {
+        fun findCol(vararg names: String, exclude: Set<Int> = emptySet()): Int? {
             if (!hasHeader) return null
-            return headerCols.indexOfFirst { col -> names.any { col == it || col.contains(it) } }
-                .takeIf { it >= 0 }
+            // Exact header match ALWAYS wins over substring match (P1-07: prevents "englishmeaning" stealing "meaning")
+            for (name in names) {
+                val exactIdx = headerCols.indexOfFirst { it == name }
+                if (exactIdx >= 0 && exactIdx !in exclude) return exactIdx
+            }
+            for (name in names) {
+                val subIdx = headerCols.withIndex().indexOfFirst { (idx, col) ->
+                    idx !in exclude && col.contains(name)
+                }
+                if (subIdx >= 0) return subIdx
+            }
+            return null
         }
 
         val wordCol = findCol("word", "单词", "词汇") ?: 0
-        val meaningCol = findCol("meaning", "中文释义", "释义", "中文", "translation")
-            ?: run {
-                val sample = rows.getOrNull(startIdx) ?: emptyList()
-                val col1 = sample.getOrNull(1).orEmpty().trim()
-                if (sample.size >= 3 && (col1.startsWith("/") || col1.startsWith("["))) 2 else 1
-            }
+        val enMeaningCol = findCol("englishmeaning", "english_meaning", "英英释义", "英英", "endef")
+        val exampleZhCol = findCol("examplezh", "example_zh", "例句翻译", "例句中文")
+        val meaningCol = findCol(
+            "meaning", "中文释义", "释义", "中文", "translation",
+            exclude = setOfNotNull(enMeaningCol, exampleZhCol),
+        ) ?: run {
+            val sample = rows.getOrNull(startIdx) ?: emptyList()
+            val col1 = sample.getOrNull(1).orEmpty().trim()
+            if (sample.size >= 3 && (col1.startsWith("/") || col1.startsWith("["))) 2 else 1
+        }
         val phoneticCol = findCol("phonetic", "音标", "ipa")
             ?: run {
                 val sample = rows.getOrNull(startIdx) ?: emptyList()
                 val col1 = sample.getOrNull(1).orEmpty().trim()
                 if (meaningCol == 2 && (col1.startsWith("/") || col1.startsWith("["))) 1 else null
             }
-        val enMeaningCol = findCol("englishmeaning", "英英", "endef")
-        val exampleCol = findCol("example", "例句", "sentence")
-            ?: run {
-                val sample = rows.getOrNull(startIdx) ?: emptyList()
-                if (!hasHeader && sample.size > meaningCol + 1) meaningCol + 1 else null
-            }
-        val exampleZhCol = findCol("examplezh", "例句翻译", "例句中文")
+        val exampleCol = findCol(
+            "example", "例句", "sentence",
+            exclude = setOfNotNull(exampleZhCol),
+        ) ?: run {
+            val sample = rows.getOrNull(startIdx) ?: emptyList()
+            if (!hasHeader && sample.size > meaningCol + 1) meaningCol + 1 else null
+        }
         val formsCol = findCol("wordforms", "词形", "forms")
         val collCol = findCol("collocations", "搭配", "phrases")
         val derivCol = findCol("derivatives", "派生")
         val synCol = findCol("synonyms", "近义")
+        val noteCol = findCol("note", "笔记", "备注")
 
         val entries = mutableListOf<ParsedWordEntry>()
         var skipped = 0
@@ -316,6 +412,7 @@ object WordbookParser {
             val exEn = exampleCol?.let { row.getOrNull(it)?.trim() }.orEmpty()
             val exZh = exampleZhCol?.let { row.getOrNull(it)?.trim() }.orEmpty()
             val examples = if (exEn.isNotEmpty()) listOf(ExampleSentence(exEn, exZh)) else emptyList()
+            val note = noteCol?.let { row.getOrNull(it)?.trim() }.orEmpty()
 
             entries += ParsedWordEntry(
                 word = word,
@@ -333,24 +430,31 @@ object WordbookParser {
                     ?.let { parseRelatedWordsString(it) } ?: emptyList(),
                 synonyms = synCol?.let { row.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
                     ?.let { parseRelatedWordsString(it) } ?: emptyList(),
+                note = note,
             )
         }
 
         return ParseResult(entries, skipped, "delimited", delimiter)
     }
 
-    private fun detectDelimiter(lines: List<String>): String {
+    private fun detectDelimiter(lines: List<String>, fileName: String? = null): String {
         val sample = lines.take(15)
+        val half = maxOf(1, sample.size / 2)
         fun score(check: (String) -> Boolean) = sample.count(check)
         val tabScore = score { '\t' in it }
         val pipeScore = score { '|' in it }
         val commaScore = score { ',' in it }
         val dashScore = score { it.contains(" - ") || it.contains(" — ") }
+
+        val ext = fileName?.lowercase()?.substringAfterLast('.', "")
+        if (ext == "tsv" && tabScore > 0) return "tab"
+        if (ext == "csv" && commaScore > 0 && tabScore < half) return "comma"
+
         return when {
-            tabScore >= sample.size / 2 && tabScore > 0 -> "tab"
-            pipeScore >= sample.size / 2 && pipeScore > 0 -> "pipe"
-            commaScore >= sample.size / 2 && commaScore > 0 -> "comma"
-            dashScore >= sample.size / 2 && dashScore > 0 -> "dash"
+            tabScore >= half -> "tab"
+            pipeScore >= half -> "pipe"
+            commaScore >= half -> "comma"
+            dashScore >= half -> "dash"
             else -> "space"
         }
     }
@@ -371,11 +475,18 @@ object WordbookParser {
         while (i < line.length) {
             val ch = line[i]
             if (ch == '"') {
-                if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
-                    sb.append('"')
-                    i++
+                if (inQuotes) {
+                    if (i + 1 < line.length && line[i + 1] == '"') {
+                        sb.append('"')
+                        i++
+                    } else {
+                        inQuotes = false
+                    }
+                } else if (sb.isBlank()) {
+                    sb.clear()
+                    inQuotes = true
                 } else {
-                    inQuotes = !inQuotes
+                    sb.append('"')
                 }
             } else if (ch == ',' && !inQuotes) {
                 out += sb.toString().trim()
@@ -395,8 +506,8 @@ object WordbookParser {
             val arr = when (root) {
                 is JsonArray -> root
                 is JsonObject -> (root["words"] ?: root["entries"] ?: root["list"] ?: root["data"]) as? JsonArray
-                    ?: return ParseResult(emptyList(), 0, "json")
-                else -> return ParseResult(emptyList(), 0, "json")
+                    ?: return ParseResult(emptyList(), 0, "json", error = "JSON 对象缺少 words/entries/list/data 词表数组")
+                else -> return ParseResult(emptyList(), 0, "json", error = "JSON 顶层必须是数组或词表对象")
             }
             val entries = mutableListOf<ParsedWordEntry>()
             var skipped = 0
@@ -405,8 +516,13 @@ object WordbookParser {
                 if (parsed != null) entries += parsed else skipped++
             }
             ParseResult(entries, skipped, "json")
-        } catch (_: Exception) {
-            ParseResult(emptyList(), 0, "json")
+        } catch (e: Exception) {
+            ParseResult(
+                entries = emptyList(),
+                skippedCount = 0,
+                detectedFormat = "json",
+                error = "JSON 解析失败：${e.message ?: "语法错误"}",
+            )
         }
     }
 

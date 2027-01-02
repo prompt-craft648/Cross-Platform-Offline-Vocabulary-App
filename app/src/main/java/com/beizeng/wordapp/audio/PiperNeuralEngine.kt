@@ -7,16 +7,17 @@ import android.content.Context
 import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.io.FileInputStream
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.nio.channels.FileChannel
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -40,6 +41,12 @@ private data class PiperVoiceConfig(
     val phoneme_id_map: Map<String, List<Int>> = emptyMap(),
 )
 
+private data class LoadedPiperModel(
+    val env: OrtEnvironment,
+    val session: OrtSession,
+    val voiceConfig: PiperVoiceConfig,
+)
+
 data class SynthesizedAudio(
     val pcm: ShortArray,
     val sampleRate: Int,
@@ -49,6 +56,7 @@ data class SynthesizedAudio(
  * 100% offline Piper VITS neural speech synthesizer running on Microsoft ONNX Runtime Android (1.22.0).
  * - Byte-budgeted 8 MiB PCM LruCache (prevents unbounded RAM growth on long sentences — P1-05)
  * - Direct FloatBuffer conversion (avoids redundant full FloatArray copy)
+ * - Strict lock ordering (`initMutex` -> `inferMutex`) protects ONNX native session swap/close (P0-06)
  * - Supports explicit retry after initialization failure (P1-13)
  */
 class PiperNeuralEngine(private val context: Context) {
@@ -66,9 +74,8 @@ class PiperNeuralEngine(private val context: Context) {
     private val initMutex = Mutex()
     private val inferMutex = Mutex()
 
-    private var env: OrtEnvironment? = null
-    private var session: OrtSession? = null
-    private var voiceConfig: PiperVoiceConfig? = null
+    @Volatile
+    private var loadedModel: LoadedPiperModel? = null
 
     @Volatile
     var isAvailable: Boolean = false
@@ -92,77 +99,83 @@ class PiperNeuralEngine(private val context: Context) {
         return initMutex.withLock {
             if (isAvailable && !forceRetry) return@withLock true
             if (initAttempted && !forceRetry) return@withLock isAvailable
-            val ok = withContext(Dispatchers.IO) { loadModelInternal() }
+            val ok = loadModelInternal()
             isAvailable = ok
             initAttempted = true
             ok
         }
     }
 
-    private fun loadModelInternal(): Boolean {
+    private suspend fun loadModelInternal(): Boolean {
         return try {
-            val assetList = context.assets.list("tts")?.toSet().orEmpty()
-            if (LOCAL_MODEL_NAME !in assetList || "$LOCAL_MODEL_NAME.json" !in assetList) {
-                lastError = "未找到内置离线语音模型文件"
-                return false
-            }
-
-            val configRaw = context.assets.open(ASSET_CONFIG).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val cfg = json.decodeFromString<PiperVoiceConfig>(configRaw)
-            if (cfg.phoneme_id_map.isEmpty()) {
-                lastError = "离线语音音素映射表为空"
-                return false
-            }
-
-            val ortEnv = OrtEnvironment.getEnvironment()
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threads)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-
-            // P1-13: Zero-copy AssetFileDescriptor mmap directly from uncompressed APK asset!
-            // Eliminates 60MB duplicate copy into filesDir and speeds up cold start.
-            val ttsDir = File(context.filesDir, "tts")
-            val localModel = File(ttsDir, LOCAL_MODEL_NAME)
-            val versionStamp = File(ttsDir, "$LOCAL_MODEL_NAME.ver")
-
-            val ortSession = tryCreateSessionFromAssetMmap(ortEnv, opts)?.also {
-                // Reclaim any legacy 60MB duplicate model file from older versions!
-                runCatching {
-                    if (localModel.exists()) localModel.delete()
-                    if (versionStamp.exists()) versionStamp.delete()
+            val newModel = withContext(Dispatchers.IO) {
+                val assetList = context.assets.list("tts")?.toSet().orEmpty()
+                if (LOCAL_MODEL_NAME !in assetList || "$LOCAL_MODEL_NAME.json" !in assetList) {
+                    lastError = "未找到内置离线语音模型文件"
+                    return@withContext null
                 }
-                Log.i("PiperTTS", "Loaded Piper ONNX model via zero-copy Asset mmap (saved 60MB storage)")
-            } ?: run {
-                // Graceful fallback if APK repackaging compressed the asset
-                ttsDir.mkdirs()
-                val expectedSize = runCatching {
-                    context.assets.openFd(ASSET_MODEL).use { it.length }
-                }.getOrDefault(-1L)
-                val stampMatches = versionStamp.exists() && versionStamp.readText().trim() == "$MODEL_CACHE_VERSION:$expectedSize"
-                val needsCopy = !localModel.exists() || !stampMatches || (expectedSize > 0 && localModel.length() != expectedSize)
-                if (needsCopy) {
-                    val tmp = File(ttsDir, "$LOCAL_MODEL_NAME.tmp")
-                    context.assets.open(ASSET_MODEL).use { input ->
-                        tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
-                    }
-                    if (localModel.exists() && !localModel.delete()) {
-                        Log.w("PiperTTS", "Could not delete stale model before atomic replace")
-                    }
-                    if (!tmp.renameTo(localModel)) {
-                        tmp.copyTo(localModel, overwrite = true)
-                        tmp.delete()
-                    }
-                    runCatching { versionStamp.writeText("$MODEL_CACHE_VERSION:$expectedSize") }
-                }
-                ortEnv.createSession(localModel.absolutePath, opts)
-            }
 
-            runCatching { session?.close() }
-            env = ortEnv
-            session = ortSession
-            voiceConfig = cfg
+                val configRaw = context.assets.open(ASSET_CONFIG).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val cfg = json.decodeFromString<PiperVoiceConfig>(configRaw)
+                if (cfg.phoneme_id_map.isEmpty()) {
+                    lastError = "离线语音音素映射表为空"
+                    return@withContext null
+                }
+
+                val ortEnv = OrtEnvironment.getEnvironment()
+                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+                // P1-13: Zero-copy AssetFileDescriptor mmap directly from uncompressed APK asset!
+                // Eliminates 60MB duplicate copy into filesDir and speeds up cold start.
+                val ttsDir = File(context.filesDir, "tts")
+                val localModel = File(ttsDir, LOCAL_MODEL_NAME)
+                val versionStamp = File(ttsDir, "$LOCAL_MODEL_NAME.ver")
+
+                val ortSession = OrtSession.SessionOptions().use { opts ->
+                    opts.setIntraOpNumThreads(threads)
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+
+                    tryCreateSessionFromAssetMmap(ortEnv, opts)?.also {
+                        // Reclaim any legacy 60MB duplicate model file from older versions!
+                        runCatching {
+                            if (localModel.exists()) localModel.delete()
+                            if (versionStamp.exists()) versionStamp.delete()
+                        }
+                        Log.i("PiperTTS", "Loaded Piper ONNX model via zero-copy Asset mmap (saved 60MB storage)")
+                    } ?: run {
+                        // Graceful fallback if APK repackaging compressed the asset
+                        ttsDir.mkdirs()
+                        val expectedSize = runCatching {
+                            context.assets.openFd(ASSET_MODEL).use { it.length }
+                        }.getOrDefault(-1L)
+                        val stampMatches = versionStamp.exists() && versionStamp.readText().trim() == "$MODEL_CACHE_VERSION:$expectedSize"
+                        val needsCopy = !localModel.exists() || !stampMatches || (expectedSize > 0 && localModel.length() != expectedSize)
+                        if (needsCopy) {
+                            val tmp = File(ttsDir, "$LOCAL_MODEL_NAME.tmp")
+                            context.assets.open(ASSET_MODEL).use { input ->
+                                tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
+                            }
+                            if (localModel.exists() && !localModel.delete()) {
+                                Log.w("PiperTTS", "Could not delete stale model before atomic replace")
+                            }
+                            if (!tmp.renameTo(localModel)) {
+                                tmp.copyTo(localModel, overwrite = true)
+                                tmp.delete()
+                            }
+                            runCatching { versionStamp.writeText("$MODEL_CACHE_VERSION:$expectedSize") }
+                        }
+                        ortEnv.createSession(localModel.absolutePath, opts)
+                    }
+                }
+                LoadedPiperModel(ortEnv, ortSession, cfg)
+            } ?: return false
+
+            // Caller holds initMutex; acquire inferMutex before swapping/closing session (P0-06).
+            inferMutex.withLock {
+                val previous = loadedModel
+                loadedModel = newModel
+                runCatching { previous?.session?.close() }
+            }
             lastError = null
             true
         } catch (t: Throwable) {
@@ -178,7 +191,7 @@ class PiperNeuralEngine(private val context: Context) {
     ): OrtSession? {
         return try {
             context.assets.openFd(ASSET_MODEL).use { afd ->
-                FileInputStream(afd.fileDescriptor).use { fis ->
+                afd.createInputStream().use { fis ->
                     val mapped = fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.length)
                     ortEnv.createSession(mapped, opts)
                 }
@@ -194,7 +207,7 @@ class PiperNeuralEngine(private val context: Context) {
         if (!initialize()) return null
 
         val clampedSpeed = speed.coerceIn(0.6f, 1.4f)
-        val cacheKey = "$MODEL_CACHE_VERSION|$piperIpa@${"%.2f".format(clampedSpeed)}"
+        val cacheKey = "$MODEL_CACHE_VERSION|$piperIpa@${String.format(Locale.US, "%.2f", clampedSpeed)}"
         pcmCache.get(cacheKey)?.let { return it }
 
         return inferMutex.withLock {
@@ -210,9 +223,10 @@ class PiperNeuralEngine(private val context: Context) {
     }
 
     private fun runInference(piperIpa: String, speed: Float): SynthesizedAudio? {
-        val ortEnv = env ?: return null
-        val ortSession = session ?: return null
-        val cfg = voiceConfig ?: return null
+        val model = loadedModel ?: return null
+        val ortEnv = model.env
+        val ortSession = model.session
+        val cfg = model.voiceConfig
 
         val tokResult = IpaToPiperMapper.tokenize(piperIpa, cfg.phoneme_id_map)
         if (tokResult.unsupportedCodePoints.isNotEmpty()) {
@@ -301,7 +315,16 @@ class PiperNeuralEngine(private val context: Context) {
 
     fun close() {
         pcmCache.evictAll()
-        runCatching { session?.close() }
-        session = null
+        runBlocking {
+            initMutex.withLock {
+                inferMutex.withLock {
+                    val previous = loadedModel
+                    loadedModel = null
+                    isAvailable = false
+                    initAttempted = false
+                    runCatching { previous?.session?.close() }
+                }
+            }
+        }
     }
 }

@@ -19,7 +19,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -63,9 +62,10 @@ fun ReviewScreen(
     onLoadDueWords: suspend (scope: String, activeBookId: String?, todayKey: String, order: ReviewOrder, limit: Int) -> List<WordCard>,
     onLoadQuizChoices: suspend (WordCard) -> List<WordCard>,
     onLookupRelatedWord: suspend (String) -> WordCard?,
-    onLoadPersistedSession: suspend () -> PersistedStudySession?,
+    onLoadPersistedSession: suspend (sessionKey: String) -> PersistedStudySession?,
+    onLoadLatestReviewSession: suspend (todayKey: String, activeBookId: String?) -> PersistedStudySession?,
     onSavePersistedSession: (PersistedStudySession) -> Unit,
-    onClearPersistedSession: () -> Unit,
+    onClearPersistedSession: (sessionKey: String) -> Unit,
     onChangeStudyMode: (StudyMode) -> Unit,
     onToggleStar: (WordCard) -> Unit,
     onSaveNote: (WordCard, String) -> Unit,
@@ -96,13 +96,18 @@ fun ReviewScreen(
     val studyMode = StudyMode.fromId(settings.studyMode)
     val reviewOrder = ReviewOrder.fromId(settings.reviewOrder)
 
-    var scope by remember(initialHardOnly) {
+    var scope by remember {
         mutableStateOf(if (initialHardOnly) ReviewScope.HARD_WORDS else ReviewScope.ALL_BOOKS)
     }
     var scopeMenuExpanded by remember { mutableStateOf(false) }
-    var sessionSeed by remember { mutableIntStateOf(0) }
+    var reloadTrigger by remember { mutableIntStateOf(0) }
     var extraAllowance by remember { mutableIntStateOf(0) }
-    var drillWordIds by remember { mutableStateOf<List<String>?>(null) }
+    var isDrillMode by remember { mutableStateOf(false) }
+    var pendingDrillIds by remember { mutableStateOf<List<String>?>(null) }
+    var isExplicitScopeSwitch by remember { mutableStateOf(false) }
+    var lastLoadedDateKey by remember { mutableStateOf(state.todayKey) }
+    var lastInitialHardOnly by remember { mutableStateOf(initialHardOnly) }
+    var activeLegacySessionKey by remember { mutableStateOf<String?>(null) }
     var isLoadingSession by remember { mutableStateOf(true) }
 
     var queue by remember { mutableStateOf<List<ReviewSessionItem>>(emptyList()) }
@@ -129,21 +134,31 @@ fun ReviewScreen(
         onDispose { speechEngine.stopForegroundIfActive() }
     }
 
+    fun activeSessionKey(drill: Boolean = isDrillMode, targetScope: ReviewScope = scope): String =
+        if (drill) "review_DRILL" else "review_${targetScope.name}"
+
     fun persistCurrentSession(
         nextQueue: List<ReviewSessionItem>,
         nextReviewed: Int,
         nextMissed: Set<String>,
         initCount: Int = initialSessionCount,
     ) {
+        val key = activeSessionKey()
+        activeLegacySessionKey?.let { legacyKey ->
+            if (legacyKey != key) {
+                onClearPersistedSession(legacyKey)
+            }
+            activeLegacySessionKey = null
+        }
         if (nextQueue.isEmpty()) {
-            onClearPersistedSession()
+            onClearPersistedSession(key)
             return
         }
         onSavePersistedSession(
             PersistedStudySession(
-                sessionKey = "review",
+                sessionKey = key,
                 bookId = state.activeBook?.id,
-                scope = if (drillWordIds != null) "DRILL" else scope.name,
+                scope = if (isDrillMode) "DRILL" else scope.name,
                 dateKey = state.todayKey,
                 initialCount = initCount,
                 completedCount = nextReviewed,
@@ -155,58 +170,138 @@ fun ReviewScreen(
         )
     }
 
-    LaunchedEffect(scope, state.activeBook?.id, sessionSeed, drillWordIds, state.ready) {
+    // Automatically reload if midnight passes while Review screen is on empty/completed summary
+    LaunchedEffect(state.todayKey, state.ready) {
+        if (state.ready && state.todayKey != lastLoadedDateKey && queue.isEmpty() && !isLoadingSession) {
+            isDrillMode = false
+            pendingDrillIds = null
+            extraAllowance = 0
+            isExplicitScopeSwitch = false
+            reloadTrigger++
+        }
+    }
+
+    LaunchedEffect(initialHardOnly, state.activeBook?.id, reloadTrigger, state.ready) {
         if (!state.ready) return@LaunchedEffect
+        if (initialHardOnly != lastInitialHardOnly) {
+            lastInitialHardOnly = initialHardOnly
+            isDrillMode = false
+            pendingDrillIds = null
+            extraAllowance = 0
+            isExplicitScopeSwitch = false
+            scope = if (initialHardOnly) ReviewScope.HARD_WORDS else ReviewScope.ALL_BOOKS
+        }
+
+        val drillToStart = pendingDrillIds
+        pendingDrillIds = null
+        val allowance = extraAllowance
+        extraAllowance = 0
+        val explicitSwitch = isExplicitScopeSwitch
+        isExplicitScopeSwitch = false
+
         isLoadingSession = true
         speechEngine.stopForegroundIfActive()
 
-        val restored = if (sessionSeed == 0 && extraAllowance == 0 && drillWordIds == null) {
-            onLoadPersistedSession()?.takeIf {
-                it.dateKey == state.todayKey &&
-                    it.items.isNotEmpty() &&
-                    it.scope == scope.name &&
-                    (scope != ReviewScope.ACTIVE_BOOK || it.bookId == state.activeBook?.id)
-            }
-        } else null
-
-        if (restored != null) {
-            val existingIds = onLoadWordsByIds(restored.items.map { it.wordId }).map { it.id }.toSet()
-            val validItems = restored.items
-                .filter { it.wordId in existingIds }
-                .map { ReviewSessionItem(it.wordId, it.attemptType) }
-            if (validItems.isNotEmpty()) {
-                queue = validItems
-                initialSessionCount = max(restored.initialCount, validItems.size + restored.completedCount)
-                reviewedInSession = restored.completedCount
-                missedWordIds = restored.missedWordIds
-                sessionStartedAt = restored.startedAt
-                cardStepCounter = 0
-                lastGradedStep = -1
-                deckPhase = DeckPhase.IDLE
-                undoStack = emptyList()
-                cardShownAt = System.currentTimeMillis()
-                revealed = false
-                pickedQuizWord = null
-                typedSpelling = ""
-                isLoadingSession = false
-                return@LaunchedEffect
+        if (drillToStart == null && allowance == 0) {
+            if (!initialHardOnly && reloadTrigger == 0 && !explicitSwitch) {
+                val latest = onLoadLatestReviewSession(state.todayKey, state.activeBook?.id)?.takeIf {
+                    it.dateKey == state.todayKey &&
+                        it.items.isNotEmpty() &&
+                        (it.scope != ReviewScope.ACTIVE_BOOK.name || it.bookId == state.activeBook?.id)
+                }
+                if (latest != null) {
+                    val existingIds = onLoadWordsByIds(latest.items.map { it.wordId }).map { it.id }.toSet()
+                    val validItems = latest.items
+                        .filter { it.wordId in existingIds }
+                        .map { ReviewSessionItem(it.wordId, it.attemptType) }
+                    if (validItems.isNotEmpty()) {
+                        if (latest.scope == "DRILL") {
+                            isDrillMode = true
+                        } else {
+                            isDrillMode = false
+                            scope = ReviewScope.entries.firstOrNull { it.name == latest.scope } ?: ReviewScope.ALL_BOOKS
+                        }
+                        val expectedKey = activeSessionKey()
+                        activeLegacySessionKey = if (latest.sessionKey != expectedKey) latest.sessionKey else null
+                        queue = validItems
+                        initialSessionCount = max(latest.initialCount, validItems.size + latest.completedCount)
+                        reviewedInSession = latest.completedCount
+                        missedWordIds = latest.missedWordIds
+                        missedCardsForSummary = emptyList()
+                        sessionStartedAt = latest.startedAt
+                        cardStepCounter = 0
+                        lastGradedStep = -1
+                        deckPhase = DeckPhase.IDLE
+                        undoStack = emptyList()
+                        cardShownAt = System.currentTimeMillis()
+                        revealed = false
+                        pickedQuizWord = null
+                        typedSpelling = ""
+                        lastLoadedDateKey = state.todayKey
+                        isLoadingSession = false
+                        return@LaunchedEffect
+                    } else {
+                        onClearPersistedSession(latest.sessionKey)
+                    }
+                }
             } else {
-                onClearPersistedSession()
+                if (initialHardOnly && !explicitSwitch) {
+                    scope = ReviewScope.HARD_WORDS
+                    isDrillMode = false
+                }
+                val targetKey = activeSessionKey(drill = false, targetScope = scope)
+                val savedForScope = onLoadPersistedSession(targetKey)?.takeIf {
+                    it.dateKey == state.todayKey &&
+                        it.items.isNotEmpty() &&
+                        (scope != ReviewScope.ACTIVE_BOOK || it.bookId == state.activeBook?.id)
+                }
+                if (savedForScope != null) {
+                    val existingIds = onLoadWordsByIds(savedForScope.items.map { it.wordId }).map { it.id }.toSet()
+                    val validItems = savedForScope.items
+                        .filter { it.wordId in existingIds }
+                        .map { ReviewSessionItem(it.wordId, it.attemptType) }
+                    if (validItems.isNotEmpty()) {
+                        isDrillMode = false
+                        activeLegacySessionKey = null
+                        queue = validItems
+                        initialSessionCount = max(savedForScope.initialCount, validItems.size + savedForScope.completedCount)
+                        reviewedInSession = savedForScope.completedCount
+                        missedWordIds = savedForScope.missedWordIds
+                        missedCardsForSummary = emptyList()
+                        sessionStartedAt = savedForScope.startedAt
+                        cardStepCounter = 0
+                        lastGradedStep = -1
+                        deckPhase = DeckPhase.IDLE
+                        undoStack = emptyList()
+                        cardShownAt = System.currentTimeMillis()
+                        revealed = false
+                        pickedQuizWord = null
+                        typedSpelling = ""
+                        lastLoadedDateKey = state.todayKey
+                        isLoadingSession = false
+                        return@LaunchedEffect
+                    } else {
+                        onClearPersistedSession(targetKey)
+                    }
+                }
             }
         }
 
-        val isDrillSession = drillWordIds != null || scope == ReviewScope.HARD_WORDS
-        val list = if (drillWordIds != null) {
-            onLoadWordsByIds(drillWordIds!!)
+        activeLegacySessionKey = null
+        val list = if (drillToStart != null) {
+            isDrillMode = true
+            onLoadWordsByIds(drillToStart)
         } else {
+            isDrillMode = false
             val cap = when {
                 scope == ReviewScope.HARD_WORDS -> 500
-                extraAllowance == Int.MAX_VALUE -> 1000
-                extraAllowance > 0 -> extraAllowance
+                allowance == Int.MAX_VALUE -> 1000
+                allowance > 0 -> allowance
                 else -> max(0, settings.dailyReviewLimit - state.todayLog.reviewed)
             }
             onLoadDueWords(scope.name, state.activeBook?.id, state.todayKey, reviewOrder, cap)
         }
+        val isDrillSession = isDrillMode || scope == ReviewScope.HARD_WORDS
         val initialType = if (isDrillSession) ReviewAttemptType.DRILL else ReviewAttemptType.DUE
         val newQueue = list.map { ReviewSessionItem(it.id, initialType) }
         queue = newQueue
@@ -223,13 +318,8 @@ fun ReviewScreen(
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
+        lastLoadedDateKey = state.todayKey
         isLoadingSession = false
-
-        if (newQueue.isNotEmpty()) {
-            persistCurrentSession(newQueue, 0, emptySet(), list.size)
-        } else {
-            onClearPersistedSession()
-        }
     }
 
     // 3-Card Deck Prefetch ONLY (current + next + prev) — ZERO 30k-word RAM overhead!
@@ -246,10 +336,13 @@ fun ReviewScreen(
     val currentCard = currentItem?.let { deckMap[it.wordId] }
     val nextCard = nextItem?.let { deckMap[it.wordId] }
     val prevCard = prevItem?.let { deckMap[it.wordId] }
+    var spellInput by remember(currentCard?.id, cardStepCounter) { mutableStateOf("") }
 
     LaunchedEffect(queue.isEmpty(), missedWordIds) {
-        if (queue.isEmpty() && missedWordIds.isNotEmpty()) {
-            missedCardsForSummary = onLoadWordsByIds(missedWordIds.toList())
+        missedCardsForSummary = if (queue.isEmpty() && missedWordIds.isNotEmpty()) {
+            onLoadWordsByIds(missedWordIds.toList())
+        } else {
+            emptyList()
         }
     }
 
@@ -265,7 +358,7 @@ fun ReviewScreen(
         revealed = false
         pickedQuizWord = null
         typedSpelling = ""
-        if (currentCard != null && (settings.autoSpeak || studyMode == StudyMode.LISTEN)) {
+        if (currentCard != null && ((settings.autoSpeak && studyMode != StudyMode.ZH_TO_EN) || studyMode == StudyMode.LISTEN)) {
             speechEngine.speakPronunciation(
                 word = currentCard.word,
                 pron = currentCard.effectivePronunciations().firstOrNull(),
@@ -282,7 +375,7 @@ fun ReviewScreen(
 
     fun browseCard(forward: Boolean) {
         if (queue.size <= 1) return
-        speechEngine.stopAll(AudioOwner.REVIEW)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = true
         revealed = false
         pickedQuizWord = null
@@ -312,7 +405,7 @@ fun ReviewScreen(
         val card = currentCard ?: return
         lastGradedStep = cardStepCounter
 
-        speechEngine.stopAll(AudioOwner.REVIEW)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = false
 
         val actionDateKey = state.todayKey
@@ -404,7 +497,7 @@ fun ReviewScreen(
     fun handleUndo() {
         if (deckPhase != DeckPhase.IDLE) return
         val last = undoStack.lastOrNull() ?: return
-        speechEngine.stopAll(AudioOwner.REVIEW)
+        speechEngine.stopForegroundIfActive()
         promotedFromSwipe = false
         undoStack = undoStack.dropLast(1)
         onUndoReviewAttempt(
@@ -438,7 +531,7 @@ fun ReviewScreen(
         ReviewScope.HARD_WORDS -> state.hardWordsCount
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxSize().imePadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
@@ -456,7 +549,7 @@ fun ReviewScreen(
                             .padding(vertical = 2.dp),
                     ) {
                         Text(
-                            text = if (drillWordIds != null) "易忘复盘" else scope.label,
+                            text = if (isDrillMode) "易忘复盘" else scope.label,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = palette.text,
@@ -476,7 +569,7 @@ fun ReviewScreen(
                     }
                     DropdownMenu(expanded = scopeMenuExpanded, onDismissRequest = { scopeMenuExpanded = false }) {
                         ReviewScope.entries.forEach { sc ->
-                            val sel = scope == sc && drillWordIds == null
+                            val sel = scope == sc && !isDrillMode
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -490,10 +583,12 @@ fun ReviewScreen(
                                 },
                                 onClick = {
                                     scopeMenuExpanded = false
-                                    drillWordIds = null
+                                    pendingDrillIds = null
+                                    isDrillMode = false
                                     extraAllowance = 0
                                     scope = sc
-                                    sessionSeed++
+                                    isExplicitScopeSwitch = true
+                                    reloadTrigger++
                                 },
                             )
                         }
@@ -547,18 +642,24 @@ fun ReviewScreen(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     val elapsedTotal = ((System.currentTimeMillis() - sessionStartedAt) / 1000L).toInt().coerceAtLeast(1)
+                    val reachedDailyLimit = scope != ReviewScope.HARD_WORDS &&
+                        !isDrillMode &&
+                        remainingOutsideCap > 0 &&
+                        state.todayLog.reviewed >= settings.dailyReviewLimit
                     val extras: List<Pair<String, () -> Unit>> = if (remainingOutsideCap > 0 && scope != ReviewScope.HARD_WORDS) {
                         listOf(
                             "继续 +20 词" to {
-                                drillWordIds = null
+                                pendingDrillIds = null
                                 extraAllowance = 20
-                                sessionSeed++
+                                isExplicitScopeSwitch = false
+                                reloadTrigger++
                                 Unit
                             },
                             "清空全部 ($remainingOutsideCap)" to {
-                                drillWordIds = null
+                                pendingDrillIds = null
                                 extraAllowance = Int.MAX_VALUE
-                                sessionSeed++
+                                isExplicitScopeSwitch = false
+                                reloadTrigger++
                                 Unit
                             },
                         )
@@ -567,9 +668,17 @@ fun ReviewScreen(
                     val nextUpcoming = state.forecast.drop(1).firstOrNull { it.count > 0 }
 
                     SessionSummaryCard(
-                        title = if (reviewedInSession > 0) "本轮复习已完成" else if (remainingOutsideCap > 0) "今日复习上限已达成" else "当前暂无到期词",
+                        title = when {
+                            reviewedInSession > 0 -> "本轮复习已完成"
+                            reachedDailyLimit -> "今日复习上限已达成"
+                            scope == ReviewScope.HARD_WORDS -> "暂无难词需要专攻"
+                            else -> "当前暂无到期词"
+                        },
                         subtitle = when {
-                            remainingOutsideCap > 0 -> "已达每日上限（${settings.dailyReviewLimit} 次），还有 $remainingOutsideCap 词可继续清空。"
+                            reachedDailyLimit -> "已达每日上限（${settings.dailyReviewLimit} 次），还有 $remainingOutsideCap 词可继续清空。"
+                            remainingOutsideCap > 0 && scope != ReviewScope.HARD_WORDS -> "当前还有 $remainingOutsideCap 个到期词等待复习，可随时继续。"
+                            scope == ReviewScope.HARD_WORDS && reviewedInSession > 0 -> "难词专项练习不会修改正式复习排程，随时可再来巩固。"
+                            scope == ReviewScope.HARD_WORDS -> "在学习或词书中标星收藏，或答错过的词会自动进入难词本。"
                             nextUpcoming != null -> "下次到期：${nextUpcoming.label}（${nextUpcoming.date}）预计 ${nextUpcoming.count} 词。"
                             else -> "去学习新词吧，明天会自动进入 ×${settings.intervalMultiplier} 倍增复习。"
                         },
@@ -579,8 +688,10 @@ fun ReviewScreen(
                         missedWords = missedCardsForSummary,
                         onDrillMissed = if (missedCardsForSummary.isNotEmpty()) {
                             {
-                                drillWordIds = missedCardsForSummary.map { it.id }
-                                sessionSeed++
+                                extraAllowance = 0
+                                isExplicitScopeSwitch = false
+                                pendingDrillIds = missedCardsForSummary.map { it.id }
+                                reloadTrigger++
                             }
                         } else null,
                         primaryActionLabel = if (state.remainingNewToday > 0) "去学新词 (${state.remainingNewToday})" else "返回概览",
@@ -615,6 +726,7 @@ fun ReviewScreen(
                         hasNextCard = nextCard != null,
                         promotedFromSwipe = promotedFromSwipe,
                         accentColor = palette.review,
+                        onAccentColor = palette.onReview,
                         leftLabel = "下一词",
                         rightLabel = "上一词",
                         onPhaseChange = { deckPhase = it },
@@ -622,11 +734,17 @@ fun ReviewScreen(
                         onSwipeRight = { browseCard(forward = false) },
                         nextCardContent = nextCard?.let { nc ->
                             val nItem = nextItem!!
+                            val nColor = when (nItem.attemptType) {
+                                ReviewAttemptType.DUE -> palette.review
+                                ReviewAttemptType.RETRY -> palette.warn
+                                ReviewAttemptType.DRILL -> palette.learn
+                            }
                             {
                                 NextCardFrontPreview(
                                     card = nc,
                                     statusLabel = formatItemStatusLabel(nc, nItem),
-                                    statusColor = palette.review,
+                                    statusColor = nColor,
+                                    onStatusColor = if (nItem.attemptType == ReviewAttemptType.DRILL) palette.onLearn else palette.onReview,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
                                 )
@@ -634,11 +752,17 @@ fun ReviewScreen(
                         },
                         prevCardContent = prevCard?.let { pc ->
                             val pItem = prevItem!!
+                            val pColor = when (pItem.attemptType) {
+                                ReviewAttemptType.DUE -> palette.review
+                                ReviewAttemptType.RETRY -> palette.warn
+                                ReviewAttemptType.DRILL -> palette.learn
+                            }
                             {
                                 NextCardFrontPreview(
                                     card = pc,
                                     statusLabel = formatItemStatusLabel(pc, pItem),
-                                    statusColor = palette.review,
+                                    statusColor = pColor,
+                                    onStatusColor = if (pItem.attemptType == ReviewAttemptType.DRILL) palette.onLearn else palette.onReview,
                                     studyMode = studyMode,
                                     speechLang = settings.speechLang,
                                 )
@@ -769,9 +893,12 @@ fun ReviewScreen(
                                                             )
                                                         },
                                                         modifier = Modifier.size(62.dp),
-                                                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = palette.review),
+                                                        colors = IconButtonDefaults.filledIconButtonColors(
+                                                            containerColor = palette.review,
+                                                            contentColor = palette.onReview,
+                                                        ),
                                                     ) {
-                                                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = Color.White, modifier = Modifier.size(28.dp))
+                                                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "播放发音", tint = palette.onReview, modifier = Modifier.size(28.dp))
                                                     }
                                                     FilledTonalButton(
                                                         onClick = {
@@ -801,6 +928,9 @@ fun ReviewScreen(
                                                     card = currentCard,
                                                     speechEngine = speechEngine,
                                                     speechLang = settings.speechLang,
+                                                    typed = spellInput,
+                                                    onTypedChange = { spellInput = it },
+                                                    audioOwner = AudioOwner.REVIEW,
                                                     onSubmit = { ans ->
                                                         typedSpelling = ans
                                                         revealed = true
@@ -857,6 +987,7 @@ fun ReviewScreen(
                                             speechEngine = speechEngine,
                                             onLookupRelatedWord = onLookupRelatedWord,
                                             onSelectRelatedWord = { detailJumpCard = it },
+                                            audioOwner = AudioOwner.REVIEW,
                                         )
                                         Spacer(Modifier.height(8.dp))
                                     }
@@ -904,23 +1035,44 @@ fun ReviewScreen(
                                 Button(
                                     enabled = deckPhase == DeckPhase.IDLE,
                                     onClick = {
-                                        revealed = true
-                                        speechEngine.playChime("flip")
-                                        if (studyMode == StudyMode.ZH_TO_EN) {
-                                            speechEngine.speakPronunciation(
-                                                word = currentCard.word,
-                                                pron = currentCard.effectivePronunciations().firstOrNull(),
-                                                owner = AudioOwner.REVIEW,
-                                            )
+                                        if (studyMode == StudyMode.SPELL) {
+                                            val ans = spellInput.trim()
+                                            typedSpelling = ans
+                                            revealed = true
+                                            if (ans.isNotEmpty()) {
+                                                speechEngine.playChime(
+                                                    if (ans.equals(currentCard.word.trim(), ignoreCase = true)) "good" else "again"
+                                                )
+                                            } else {
+                                                speechEngine.playChime("flip")
+                                            }
+                                        } else {
+                                            revealed = true
+                                            speechEngine.playChime("flip")
+                                            if (studyMode == StudyMode.ZH_TO_EN) {
+                                                speechEngine.speakPronunciation(
+                                                    word = currentCard.word,
+                                                    pron = currentCard.effectivePronunciations().firstOrNull(),
+                                                    owner = AudioOwner.REVIEW,
+                                                )
+                                            }
                                         }
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = palette.review),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.review,
+                                        contentColor = palette.onReview,
+                                    ),
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                 ) {
                                     Text(
-                                        text = if (studyMode == StudyMode.ZH_TO_EN) "核对英文与发音" else "核对释义与例句",
-                                        color = Color.White,
+                                        text = when {
+                                            studyMode == StudyMode.SPELL && spellInput.isNotBlank() -> "提交拼写"
+                                            studyMode == StudyMode.SPELL -> "跳过看答案"
+                                            studyMode == StudyMode.ZH_TO_EN -> "核对英文与发音"
+                                            else -> "核对释义与例句"
+                                        },
+                                        color = palette.onReview,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                 }
@@ -966,14 +1118,17 @@ fun ReviewScreen(
                                     Button(
                                         enabled = deckPhase == DeckPhase.IDLE,
                                         onClick = { handleRating(ReviewRating.KNOWN) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = palette.ok),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.ok,
+                                            contentColor = palette.onOk,
+                                        ),
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.weight(1.3f).fillMaxHeight().heightIn(min = 52.dp),
                                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                     ) {
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text("记得", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
-                                            Text(knownSub, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.9f), maxLines = 1)
+                                            Text("记得", color = palette.onOk, fontWeight = FontWeight.Bold, maxLines = 1)
+                                            Text(knownSub, style = MaterialTheme.typography.labelSmall, color = palette.onOk.copy(alpha = 0.88f), maxLines = 1)
                                         }
                                     }
                                 }

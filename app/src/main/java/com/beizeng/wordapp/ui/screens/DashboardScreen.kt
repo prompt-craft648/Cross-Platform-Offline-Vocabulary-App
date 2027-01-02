@@ -49,7 +49,7 @@ fun DashboardScreen(
     var bookMenuExpanded by remember { mutableStateOf(false) }
     var insightTab by remember { mutableStateOf(InsightTab.FORECAST) }
 
-    val greeting = remember {
+    val greeting = remember(state.todayKey) {
         when (LocalTime.now().hour) {
             in 5..11 -> "早安"
             in 12..17 -> "下午好"
@@ -73,7 +73,7 @@ fun DashboardScreen(
     val achievements = remember(state.globalStats, state.dailyLogs, state.books.size, state.todayKey) {
         SrsEngine.computeAchievementsFromStats(state.globalStats, state.dailyLogs, state.books.size, state.todayKey)
     }
-    var selectedHeatIdx by remember { mutableStateOf(heatmap.lastIndex.coerceAtLeast(0)) }
+    var selectedHeatIdx by remember { mutableIntStateOf(heatmap.lastIndex.coerceAtLeast(0)) }
 
     val masteredTotal = state.globalStats.masteredCount
     val finishDays = remember(state.unseenActiveCount, state.settings.dailyNewLimit) {
@@ -256,12 +256,21 @@ fun DashboardScreen(
 
                         Button(
                             onClick = onGoLearn,
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.learn),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.learn,
+                                contentColor = palette.onLearn,
+                            ),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                            modifier = Modifier.fillMaxWidth().height(38.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
                         ) {
-                            Text(learnBtnText, style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
+                            Text(
+                                text = learnBtnText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.onLearn,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -306,12 +315,21 @@ fun DashboardScreen(
 
                         Button(
                             onClick = { onGoReview(false) },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.review),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.review,
+                                contentColor = palette.onReview,
+                            ),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                            modifier = Modifier.fillMaxWidth().height(38.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
                         ) {
-                            Text(reviewBtnText, style = MaterialTheme.typography.labelLarge, color = Color.White, maxLines = 1)
+                            Text(
+                                text = reviewBtnText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.onReview,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -429,7 +447,7 @@ fun DashboardScreen(
                         InsightTab.FORECAST -> {
                             val maxForecast = max(1, forecast.maxOfOrNull { it.count } ?: 1)
                             Row(
-                                modifier = Modifier.fillMaxWidth().height(98.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 104.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Bottom,
                             ) {
