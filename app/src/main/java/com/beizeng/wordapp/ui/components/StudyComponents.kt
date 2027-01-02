@@ -954,7 +954,7 @@ fun NextCardFrontPreview(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 0.dp),
     ) {
         // Matching top meta row height
         Row(
